@@ -387,10 +387,47 @@ impl GraphClient {
 
     /// Lists all items in `subpath`, capturing thumbnail URLs and `https://` `webUrl`s for files.
     ///
+    /// For the virtual `"recent"` subpath, tries `/drives/{id}/recent` first and falls back to
+    /// `/me/drive/recent` when empty or unsupported (common on personal OneDrive).
+    ///
     /// # Errors
     /// Returns a [`RemoteError`] if the request fails, authentication is rejected, or the JSON
     /// payload cannot be decoded.
     pub fn list_with_metadata(&self, subpath: &str) -> RemoteResult<GraphListing> {
+        let dir_prefix = subpath.trim_matches('/');
+        if dir_prefix.eq_ignore_ascii_case("recent") {
+            let encoded_id = utf8_percent_encode(&self.drive_id, SEGMENT);
+            let drive_recent = format!("{GRAPH_BASE}/{encoded_id}/recent");
+            let listing = match self.list_pages(drive_recent, dir_prefix, true) {
+                Ok(l) if !l.entries.is_empty() => return Ok(l),
+                Ok(_) | Err(RemoteError::NotFound | RemoteError::Server(_)) => GraphListing {
+                    entries: Vec::new(),
+                    thumbs: Vec::new(),
+                    web_urls: Vec::new(),
+                },
+                Err(e) => return Err(e),
+            };
+            let me_recent = "https://graph.microsoft.com/v1.0/me/drive/recent".to_owned();
+            return match self.list_pages(me_recent, dir_prefix, true) {
+                Ok(l) if !l.entries.is_empty() => {
+                    log::info!(
+                        "graph recent: /me/drive/recent returned {} items",
+                        l.entries.len()
+                    );
+                    Ok(l)
+                }
+                Ok(_) => {
+                    log::info!(
+                        "graph recent: both /drives/{{id}}/recent and /me/drive/recent were empty"
+                    );
+                    Ok(listing)
+                }
+                Err(e) => {
+                    log::warn!("graph recent: /me/drive/recent failed: {e}");
+                    Ok(listing)
+                }
+            };
+        }
         let clean_subpath = encode_subpath(subpath);
         let prefix = if clean_subpath.is_empty() {
             "/children"
@@ -399,11 +436,20 @@ impl GraphClient {
         };
         let suffix =
             format!("{prefix}?$select={SELECT_FIELDS}&$expand=thumbnails($select=medium,large)");
-        let mut next = Some(item_url(&self.drive_id, subpath, &suffix));
+        let first_url = item_url(&self.drive_id, subpath, &suffix);
+        self.list_pages(first_url, dir_prefix, false)
+    }
+
+    fn list_pages(
+        &self,
+        first_url: String,
+        dir_prefix: &str,
+        is_recent: bool,
+    ) -> RemoteResult<GraphListing> {
+        let mut next = Some(first_url);
         let mut entries = Vec::new();
         let mut thumbs = Vec::new();
         let mut web_urls = Vec::new();
-        let dir_prefix = subpath.trim_matches('/');
         for _ in 0..MAX_PAGES {
             let Some(url) = next.take() else {
                 break;
@@ -412,18 +458,38 @@ impl GraphClient {
             let page: ChildrenPage = serde_json::from_slice(&body)
                 .map_err(|e| RemoteError::Server(format!("invalid Graph listing response: {e}")))?;
             for item in &page.value {
-                let item_key = |name: &str| {
-                    if dir_prefix.is_empty() {
-                        name.to_owned()
-                    } else {
-                        format!("{dir_prefix}/{name}")
-                    }
+                let virtual_key = if dir_prefix.is_empty() {
+                    item.name.clone()
+                } else {
+                    format!("{dir_prefix}/{}", item.name)
                 };
+                let real_key = is_recent.then(|| {
+                    let parent = parent_subpath(
+                        item.parent_reference
+                            .as_ref()
+                            .and_then(|p| p.path.as_deref()),
+                    );
+                    if parent.is_empty() {
+                        item.name.clone()
+                    } else {
+                        format!("{parent}/{}", item.name)
+                    }
+                });
                 if let Some(urls) = item.thumbnail_urls() {
-                    thumbs.push((item_key(&item.name), urls));
+                    if let Some(ref real) = real_key
+                        && *real != virtual_key
+                    {
+                        thumbs.push((real.clone(), urls.clone()));
+                    }
+                    thumbs.push((virtual_key.clone(), urls));
                 }
                 if let Some(web_url) = item.https_web_url() {
-                    web_urls.push((item_key(&item.name), web_url));
+                    if let Some(ref real) = real_key
+                        && *real != virtual_key
+                    {
+                        web_urls.push((real.clone(), web_url.clone()));
+                    }
+                    web_urls.push((virtual_key, web_url));
                 }
                 entries.push(item.to_entry());
             }
@@ -1042,5 +1108,77 @@ mod tests {
             .search("", "a", 10, &cancel, &mut |_| {})
             .unwrap();
         assert!(idle.seen.lock().is_empty());
+    }
+
+    #[test]
+    fn lists_drive_recent_and_caches_virtual_and_real_paths() {
+        let body = r#"{
+            "value": [
+                {
+                    "name": "Budget.xlsx",
+                    "size": 99,
+                    "file": {},
+                    "webUrl": "https://contoso.sharepoint.com/Budget.xlsx",
+                    "parentReference": {"path": "/drives/b!1/root:/Finance/2026"},
+                    "thumbnails": [{"medium": {"url": "https://cdn/med"}, "large": {"url": "https://cdn/lrg"}}]
+                }
+            ]
+        }"#;
+        let transport = FakeTransport::new(vec![(200, body)]);
+        let client = GraphClient::new("b!1", "tok", Arc::<FakeTransport>::clone(&transport));
+
+        let listing = client.list_with_metadata("recent").unwrap();
+        assert_eq!(listing.entries.len(), 1);
+        assert_eq!(&*listing.entries[0].name, "Budget.xlsx");
+        assert!(
+            listing
+                .web_urls
+                .iter()
+                .any(|(k, v)| k == "recent/Budget.xlsx"
+                    && v == "https://contoso.sharepoint.com/Budget.xlsx")
+        );
+        assert!(
+            listing
+                .web_urls
+                .iter()
+                .any(|(k, v)| k == "Finance/2026/Budget.xlsx"
+                    && v == "https://contoso.sharepoint.com/Budget.xlsx")
+        );
+        assert!(
+            listing
+                .thumbs
+                .iter()
+                .any(|(k, _)| k == "recent/Budget.xlsx")
+        );
+        assert!(
+            listing
+                .thumbs
+                .iter()
+                .any(|(k, _)| k == "Finance/2026/Budget.xlsx")
+        );
+
+        let seen = transport.seen.lock();
+        assert_eq!(
+            seen[0].url,
+            "https://graph.microsoft.com/v1.0/drives/b%211/recent"
+        );
+        drop(seen);
+
+        // Falls back to /me/drive/recent when /drives/{id}/recent is empty.
+        let fallback_transport = FakeTransport::new(vec![(200, r#"{"value":[]}"#), (200, body)]);
+        let fallback_client = GraphClient::new(
+            "b!1",
+            "tok",
+            Arc::<FakeTransport>::clone(&fallback_transport),
+        );
+        let fallback = fallback_client.list_with_metadata("recent").unwrap();
+        assert_eq!(fallback.entries.len(), 1);
+        let fallback_seen = fallback_transport.seen.lock();
+        assert_eq!(fallback_seen.len(), 2);
+        assert_eq!(
+            fallback_seen[1].url,
+            "https://graph.microsoft.com/v1.0/me/drive/recent"
+        );
+        drop(fallback_seen);
     }
 }
