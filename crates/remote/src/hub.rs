@@ -15,6 +15,7 @@ use sha2::Digest as _;
 use crate::creds::SecretStore;
 use crate::dav::{DavClient, Transport};
 use crate::error::{HostKey, RemoteError, RemoteResult};
+use crate::graph::GraphClient;
 use crate::known_hosts::KnownHosts;
 use crate::mtp::{Device, Portable};
 use crate::sftp::{self, SftpConn, SshAuth};
@@ -73,6 +74,8 @@ pub struct Remotes {
     cache_dir: PathBuf,
     /// Passwords typed this session, by origin.
     session: Mutex<HashMap<String, String>>,
+    /// Session-only bearer tokens for Microsoft Graph drives, by origin (never saved to disk).
+    tokens: Mutex<HashMap<String, String>>,
     /// SFTP key files, by origin.
     key_files: Mutex<HashMap<String, PathBuf>>,
     /// Origins the user allowed to sign in over plain http (Basic auth, password unencrypted).
@@ -128,6 +131,7 @@ impl Remotes {
             portable: config.portable,
             cache_dir: config.cache_dir,
             session: Mutex::default(),
+            tokens: Mutex::default(),
             key_files: Mutex::default(),
             insecure: Mutex::default(),
             redirects: Mutex::default(),
@@ -154,6 +158,38 @@ impl Remotes {
             Some(path) => keys.insert(url.origin(), path),
             None => keys.remove(&url.origin()),
         };
+    }
+
+    /// Keeps a session-only Bearer token for Microsoft Graph drives on `url`'s origin.
+    ///
+    /// Never written to [`SecretStore`] or disk.
+    pub fn set_session_token(&self, url: &RemoteUrl, token: String) {
+        let trimmed = token.trim();
+        let mut tokens = self.tokens.lock();
+        if trimmed.is_empty() {
+            tokens.remove(&url.origin());
+        } else {
+            tokens.insert(url.origin(), trimmed.to_owned());
+        }
+    }
+
+    /// Clears any session-only Bearer token stored for `url`'s origin.
+    pub fn clear_session_token(&self, url: &RemoteUrl) {
+        self.tokens.lock().remove(&url.origin());
+    }
+
+    fn graph(&self, url: &RemoteUrl) -> RemoteResult<(GraphClient, String)> {
+        let (drive_id, subpath) = url.graph_drive_parts().ok_or(RemoteError::NotFound)?;
+        let token = self
+            .tokens
+            .lock()
+            .get(&url.origin())
+            .cloned()
+            .ok_or(RemoteError::NeedsLogin)?;
+        Ok((
+            GraphClient::new(drive_id, token, Arc::clone(&self.transport)),
+            subpath.to_owned(),
+        ))
     }
 
     /// Allows (or takes back) sending the password over plain http to this location. Keyed by
@@ -222,6 +258,30 @@ impl Remotes {
         secret: Option<String>,
         remember: bool,
     ) -> RemoteResult<Entry> {
+        if url.is_graph_drive() {
+            let origin = url.origin();
+            let trimmed = secret
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            let previous = {
+                let mut tokens = self.tokens.lock();
+                match &trimmed {
+                    Some(t) => tokens.insert(origin.clone(), t.clone()),
+                    None => tokens.remove(&origin),
+                }
+            };
+            let result = self.stat(url);
+            if result.is_err() {
+                let mut tokens = self.tokens.lock();
+                match previous {
+                    Some(p) => tokens.insert(origin, p),
+                    None => tokens.remove(&origin),
+                };
+            }
+            return result;
+        }
         let origin = url.origin();
         let previous = {
             let mut session = self.session.lock();
@@ -345,6 +405,10 @@ impl Remotes {
             let objects = self.portable.list(&url.host, &url.path)?;
             return Ok(objects.iter().map(crate::mtp::Object::entry).collect());
         }
+        if url.is_graph_drive() {
+            let (client, subpath) = self.graph(url)?;
+            return client.list(&subpath);
+        }
         if url.scheme.is_dav() {
             return self.dav(url).list(&url.path);
         }
@@ -359,6 +423,10 @@ impl Remotes {
     pub fn stat(&self, url: &RemoteUrl) -> RemoteResult<Entry> {
         if url.scheme.is_mtp() {
             return Ok(self.portable.stat(&url.host, &url.path)?.entry());
+        }
+        if url.is_graph_drive() {
+            let (client, subpath) = self.graph(url)?;
+            return client.stat(&subpath);
         }
         if url.scheme.is_dav() {
             return self.dav(url).stat(&url.path);
@@ -378,6 +446,10 @@ impl Remotes {
                 .read(&url.host, &url.path, &mut out, len, &NoProgress)?;
             return Ok(out);
         }
+        if url.is_graph_drive() {
+            let (client, subpath) = self.graph(url)?;
+            return client.read_head(&subpath, len);
+        }
         if url.scheme.is_dav() {
             return self.dav(url).read_head(&url.path, len);
         }
@@ -390,7 +462,7 @@ impl Remotes {
 
     /// Creates a folder.
     pub fn mkdir(&self, url: &RemoteUrl) -> RemoteResult<()> {
-        if url.scheme.is_mtp() {
+        if url.scheme.is_mtp() || url.is_graph_drive() {
             return Err(RemoteError::ReadOnly);
         }
         if url.scheme.is_dav() {
@@ -405,7 +477,7 @@ impl Remotes {
 
     /// Creates an empty file; fails if the name is taken.
     pub fn create_empty(&self, url: &RemoteUrl) -> RemoteResult<()> {
-        if url.scheme.is_mtp() {
+        if url.scheme.is_mtp() || url.is_graph_drive() {
             return Err(RemoteError::ReadOnly);
         }
         if self.stat(url).is_ok() {
@@ -416,7 +488,7 @@ impl Remotes {
 
     /// Renames or moves on the same server; never replaces an existing item.
     pub fn rename(&self, from: &RemoteUrl, to: &RemoteUrl) -> RemoteResult<()> {
-        if from.scheme.is_mtp() {
+        if from.scheme.is_mtp() || from.is_graph_drive() {
             return Err(RemoteError::ReadOnly);
         }
         if from.scheme.is_dav() {
@@ -433,7 +505,7 @@ impl Remotes {
     /// Deletes permanently (folders with everything in them). There is no recycle bin on a
     /// server: the caller must have confirmed.
     pub fn delete(&self, url: &RemoteUrl, sink: &dyn TransferSink) -> RemoteResult<()> {
-        if url.scheme.is_mtp() {
+        if url.scheme.is_mtp() || url.is_graph_drive() {
             return Err(RemoteError::ReadOnly);
         }
         let entry = self.stat(url)?;
@@ -529,6 +601,15 @@ impl Remotes {
                 .read(&url.host, &url.path, out, u64::MAX, sink)
                 .map(|_| ());
         }
+        if url.is_graph_drive() {
+            let (client, subpath) = self.graph(url)?;
+            let mut last = 0u64;
+            return client.download(&subpath, out, &mut |got| {
+                sink.add_bytes(got - last);
+                last = got;
+                !sink.cancelled()
+            });
+        }
         if url.scheme.is_dav() {
             let mut last = 0u64;
             return self.dav(url).download(&url.path, out, &mut |got| {
@@ -567,7 +648,7 @@ impl Remotes {
         sink: &dyn TransferSink,
     ) -> RemoteResult<()> {
         let _ = source;
-        if url.scheme.is_mtp() {
+        if url.scheme.is_mtp() || url.is_graph_drive() {
             return Err(RemoteError::ReadOnly);
         }
         if url.scheme.is_dav() {

@@ -21,6 +21,7 @@ rust_i18n::i18n!("locales", fallback = "en");
 pub mod creds;
 pub mod dav;
 pub mod error;
+pub mod graph;
 #[cfg(windows)]
 pub mod http;
 pub mod hub;

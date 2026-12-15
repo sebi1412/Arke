@@ -340,6 +340,18 @@ net.proto_dav:
   fr: "WebDAV"
   ko: "WebDAV"
   th: "WebDAV"
+net.proto_sharepoint:
+  en: SharePoint
+  zh-TW: SharePoint
+  zh-CN: SharePoint
+  de: SharePoint
+  es: SharePoint
+  pt-BR: SharePoint
+  ja: SharePoint
+  ru: "SharePoint"
+  fr: "SharePoint"
+  ko: "SharePoint"
+  th: "SharePoint"
 net.sftp_intro:
   en: Browse a server over SSH
   zh-TW: 透過 SSH 瀏覽伺服器
@@ -364,6 +376,30 @@ net.dav_intro:
   fr: "Parcourir un serveur WebDAV via https (Nextcloud, NAS, ...)"
   ko: "https로 WebDAV 서버를 탐색합니다(Nextcloud, NAS 등)"
   th: "เรียกดูเซิร์ฟเวอร์ WebDAV ผ่าน https (Nextcloud, NAS, ...)"
+net.sharepoint_intro:
+  en: "Browse a SharePoint or OneDrive drive over Microsoft Graph (read-only)"
+  zh-TW: "透過 Microsoft Graph 瀏覽 SharePoint 或 OneDrive 雲端硬碟（唯讀）"
+  zh-CN: "通过 Microsoft Graph 浏览 SharePoint 或 OneDrive 云端硬盘（只读）"
+  de: SharePoint- oder OneDrive-Laufwerk über Microsoft Graph durchsuchen (schreibgeschützt)
+  es: Explorar una unidad de SharePoint o OneDrive mediante Microsoft Graph (solo lectura)
+  pt-BR: Navegue em uma unidade do SharePoint ou OneDrive via Microsoft Graph (somente leitura)
+  ja: Microsoft Graph 経由で SharePoint または OneDrive ドライブを参照します (読み取り専用)
+  ru: "Просмотр диска SharePoint или OneDrive через Microsoft Graph (только чтение)"
+  fr: "Parcourir un lecteur SharePoint ou OneDrive via Microsoft Graph (lecture seule)"
+  ko: "Microsoft Graph를 통해 SharePoint 또는 OneDrive 드라이브를 탐색합니다(읽기 전용)"
+  th: "เรียกดูไดรฟ์ SharePoint หรือ OneDrive ผ่าน Microsoft Graph (อ่านอย่างเดียว)"
+net.sharepoint_drive:
+  en: Drive ID or Graph URL
+  zh-TW: 磁碟機識別碼或 Graph 網址
+  zh-CN: 驱动器 ID 或 Graph URL
+  de: Laufwerks-ID oder Graph-URL
+  es: ID de unidad o URL de Graph
+  pt-BR: ID da unidade ou URL do Graph
+  ja: ドライブ ID または Graph URL
+  ru: "Идентификатор диска или URL Graph"
+  fr: "ID du lecteur ou URL Graph"
+  ko: "드라이브 ID 또는 Graph URL"
+  th: "รหัสไดรฟ์หรือ URL ของ Graph"
 net.remote_login_title:
   en: Sign in to the server
   zh-TW: 登入伺服器
@@ -484,6 +520,30 @@ net.password_or_agent:
   fr: "Mot de passe (laissez vide pour utiliser votre agent SSH)"
   ko: "암호(비워 두면 SSH 에이전트 사용)"
   th: "รหัสผ่าน (เว้นว่างเพื่อใช้ SSH agent ของคุณ)"
+net.bearer_token:
+  en: Bearer token
+  zh-TW: Bearer 權杖
+  zh-CN: Bearer 令牌
+  de: Bearer-Token
+  es: Token Bearer
+  pt-BR: Token Bearer
+  ja: Bearer トークン
+  ru: "Токен Bearer"
+  fr: "Jeton Bearer"
+  ko: "Bearer 토큰"
+  th: "โทเค็น Bearer"
+net.bearer_session_only:
+  en: Used only for this session; never saved to disk.
+  zh-TW: 僅用於本次工作階段，不會儲存至磁碟。
+  zh-CN: 仅用于本次会话，不会保存到磁盘。
+  de: Wird nur für diese Sitzung verwendet und nie auf dem Datenträger gespeichert.
+  es: Solo se usa durante esta sesión; nunca se guarda en el disco.
+  pt-BR: Usado apenas nesta sessão; nunca salvo em disco.
+  ja: このセッションでのみ使用され、ディスクには保存されません。
+  ru: "Используется только в этом сеансе и никогда не сохраняется на диск."
+  fr: "Utilisé uniquement pour cette session ; jamais enregistré sur le disque."
+  ko: "이 세션에서만 사용되며 디스크에 저장되지 않습니다."
+  th: "ใช้เฉพาะในเซสชันนี้เท่านั้น และจะไม่บันทึกลงดิสก์"
 net.need_host:
   en: Enter a server name or address
   zh-TW: 請輸入伺服器名稱或位址

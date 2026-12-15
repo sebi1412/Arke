@@ -76,6 +76,7 @@ pub(crate) enum Protocol {
     Smb,
     Sftp,
     WebDav,
+    SharePoint,
 }
 
 /// A host key waiting for the user's decision.
@@ -154,11 +155,15 @@ impl NetDialog {
         };
         let mut protocol = Protocol::Smb;
         let mut use_key = false;
+        let mut is_graph_login = false;
         if let NetDialogKind::RemoteLogin { url, key_file: key } = &kind
             && let Some(url) = RemoteUrl::from_path(url)
         {
+            is_graph_login = url.is_graph_drive();
             protocol = if url.scheme == Scheme::Sftp {
                 Protocol::Sftp
+            } else if url.is_graph_drive() {
+                Protocol::SharePoint
             } else {
                 Protocol::WebDav
             };
@@ -176,10 +181,11 @@ impl NetDialog {
             }
         }
         // Ready to type right away: sign-in focuses the user name (or the password when the user
-        // is known), mapping focuses the folder.
+        // is known), mapping focuses the folder. Graph bearer-token login focuses the token field.
         let first = match &kind {
             NetDialogKind::Login { .. } => user.focus_handle(cx),
             NetDialogKind::Map { .. } => folder.focus_handle(cx),
+            NetDialogKind::RemoteLogin { .. } if is_graph_login => password.focus_handle(cx),
             NetDialogKind::RemoteLogin { .. } if user.read(cx).text().is_empty() => {
                 user.focus_handle(cx)
             }
@@ -253,7 +259,25 @@ impl NetDialog {
 
     const fn is_remote(&self) -> bool {
         matches!(self.kind, NetDialogKind::RemoteLogin { .. })
-            || matches!(self.protocol, Protocol::Sftp | Protocol::WebDav)
+            || matches!(
+                self.protocol,
+                Protocol::Sftp | Protocol::WebDav | Protocol::SharePoint
+            )
+    }
+
+    fn is_graph_drive(&self, cx: &App) -> bool {
+        match &self.kind {
+            NetDialogKind::RemoteLogin { url, .. } => {
+                RemoteUrl::from_path(url).is_some_and(|u| u.is_graph_drive())
+            }
+            NetDialogKind::Map { .. } if self.protocol == Protocol::SharePoint => true,
+            NetDialogKind::Map { .. } if self.protocol == Protocol::WebDav => {
+                let host = self.host.read(cx).committed_text().trim().to_owned();
+                host.contains("://")
+                    && RemoteUrl::parse_input(&host).is_some_and(|u| u.is_graph_drive())
+            }
+            _ => false,
+        }
     }
 
     fn set_protocol(&mut self, protocol: Protocol, window: &mut Window, cx: &mut Context<Self>) {
@@ -320,6 +344,20 @@ impl NetDialog {
                 RemoteUrl::parse_input(&host).ok_or_else(|| t!("net.need_host").into_owned())?;
             if url.user.is_none() && !user.is_empty() {
                 url.user = Some(user);
+            }
+            return Ok(url);
+        }
+        if self.protocol == Protocol::SharePoint {
+            let drive_id = host.trim_matches('/');
+            if drive_id.is_empty() {
+                return Err(t!("net.need_host").into_owned());
+            }
+            let url = RemoteUrl::parse_input(&format!(
+                "https://graph.microsoft.com/v1.0/drives/{drive_id}"
+            ))
+            .ok_or_else(|| t!("net.bad_address").into_owned())?;
+            if !url.is_graph_drive() {
+                return Err(t!("net.bad_address").into_owned());
             }
             return Ok(url);
         }
@@ -480,7 +518,7 @@ impl NetDialog {
         if let Some(server) = &redirect {
             self.remotes.set_redirect_allowed(&url, server, true);
         }
-        let remember = self.remember;
+        let remember = self.remember && !url.is_graph_drive();
         self.busy = true;
         self.error = None;
         cx.notify();
@@ -758,6 +796,8 @@ impl NetDialog {
                 t!("net.add_title").into_owned(),
                 if self.protocol == Protocol::Sftp {
                     t!("net.sftp_intro").into_owned()
+                } else if self.protocol == Protocol::SharePoint {
+                    t!("net.sharepoint_intro").into_owned()
                 } else {
                     t!("net.dav_intro").into_owned()
                 },
@@ -772,7 +812,12 @@ impl NetDialog {
     }
 
     fn render_protocols(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        const ALL: [Protocol; 3] = [Protocol::Smb, Protocol::Sftp, Protocol::WebDav];
+        const ALL: [Protocol; 4] = [
+            Protocol::Smb,
+            Protocol::Sftp,
+            Protocol::WebDav,
+            Protocol::SharePoint,
+        ];
         let selected = ALL.iter().position(|p| *p == self.protocol);
         chip_group(
             "net-protocols",
@@ -787,6 +832,7 @@ impl NetDialog {
                 (Protocol::Smb, t!("net.proto_smb")),
                 (Protocol::Sftp, t!("net.proto_sftp")),
                 (Protocol::WebDav, t!("net.proto_dav")),
+                (Protocol::SharePoint, t!("net.proto_sharepoint")),
             ]
             .into_iter()
             .enumerate()
@@ -946,13 +992,20 @@ impl NetDialog {
     fn render_remote_fields(&self, window: &Window, cx: &mut Context<Self>) -> gpui::Div {
         let sftp = self.protocol == Protocol::Sftp;
         let login = matches!(self.kind, NetDialogKind::RemoteLogin { .. });
+        let graph = self.is_graph_drive(cx);
         let use_key = self.use_key && sftp;
         let from_url = self.url_in_host(cx);
         div()
             .flex()
             .flex_col()
             .gap(theme::s_12())
-            .when(!login, |d| {
+            .when(!login && self.protocol == Protocol::SharePoint, |d| {
+                d.child(labeled(
+                    t!("net.sharepoint_drive").into_owned(),
+                    field(&self.host, window, cx),
+                ))
+            })
+            .when(!login && self.protocol != Protocol::SharePoint, |d| {
                 d.child(
                     div()
                         .flex()
@@ -980,14 +1033,16 @@ impl NetDialog {
                     },
                 ))
             })
-            .child(labeled(
-                if sftp {
-                    t!("net.user").into_owned()
-                } else {
-                    t!("net.user_dav").into_owned()
-                },
-                field(&self.user, window, cx),
-            ))
+            .when(!graph, |d| {
+                d.child(labeled(
+                    if sftp {
+                        t!("net.user").into_owned()
+                    } else {
+                        t!("net.user_dav").into_owned()
+                    },
+                    field(&self.user, window, cx),
+                ))
+            })
             .when(sftp, |d| d.child(self.render_sign_in_with(use_key, cx)))
             .when(use_key, |d| {
                 // The box and a button for the file dialog (#1011).
@@ -1009,7 +1064,9 @@ impl NetDialog {
                 ))
             })
             .child(labeled(
-                if use_key {
+                if graph {
+                    t!("net.bearer_token").into_owned()
+                } else if use_key {
                     t!("net.passphrase").into_owned()
                 } else if sftp {
                     t!("net.password_or_agent").into_owned()
@@ -1018,6 +1075,14 @@ impl NetDialog {
                 },
                 field(&self.password, window, cx),
             ))
+            .when(graph, |d| {
+                d.child(
+                    div()
+                        .text_size(theme::fs_12())
+                        .text_color(theme::text_muted())
+                        .child(t!("net.bearer_session_only").into_owned()),
+                )
+            })
     }
 
     /// Plain http with a password: say what that means before the user allows it.
@@ -1165,20 +1230,22 @@ impl Render for NetDialog {
             .when(crate::a11y::active(), |d| {
                 d.child(crate::a11y::end_label_scope())
             })
-            .child(
-                Checkbox::new(
-                    "net-remember",
-                    t!("net.remember").into_owned(),
-                    self.remember,
+            .when(!self.is_graph_drive(cx), |d| {
+                d.child(
+                    Checkbox::new(
+                        "net-remember",
+                        t!("net.remember").into_owned(),
+                        self.remember,
+                    )
+                    .key_stop()
+                    .on_toggle(move |want, _, cx| {
+                        let _ = this.update(cx, |this, cx| {
+                            this.remember = want;
+                            cx.notify();
+                        });
+                    }),
                 )
-                .key_stop()
-                .on_toggle(move |want, _, cx| {
-                    let _ = this.update(cx, |this, cx| {
-                        this.remember = want;
-                        cx.notify();
-                    });
-                }),
-            )
+            })
             .children(self.render_host_key())
             .children(self.render_insecure())
             .children(self.render_redirect())

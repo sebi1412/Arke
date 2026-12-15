@@ -229,6 +229,33 @@ impl RemoteUrl {
         self.path == "/"
     }
 
+    /// Whether this URL points at a Microsoft Graph SharePoint drive
+    /// (`https://graph.microsoft.com/v1.0/drives/{drive-id}[/...]`).
+    #[must_use]
+    pub fn is_graph_drive(&self) -> bool {
+        self.graph_drive_parts().is_some()
+    }
+
+    /// Splits a Microsoft Graph drive URL into `(drive_id, subpath)`.
+    ///
+    /// Returns `None` unless the URL is `https://graph.microsoft.com/v1.0/drives/{drive-id}[/...]`
+    /// with a non-empty drive id. `subpath` is empty at the drive root and has no leading slash.
+    #[must_use]
+    pub fn graph_drive_parts(&self) -> Option<(&str, &str)> {
+        if self.scheme != Scheme::Davs || !self.host.eq_ignore_ascii_case("graph.microsoft.com") {
+            return None;
+        }
+        let rest = self.path.strip_prefix("/v1.0/drives/")?;
+        let (drive_id, subpath) = match rest.split_once('/') {
+            Some((id, sub)) => (id, sub.trim_matches('/')),
+            None => (rest, ""),
+        };
+        if drive_id.is_empty() {
+            return None;
+        }
+        Some((drive_id, subpath))
+    }
+
     /// Last path segment; `None` at the root.
     pub fn name(&self) -> Option<&str> {
         (!self.is_root()).then(|| self.path.rsplit('/').next().unwrap_or_default())
@@ -455,5 +482,28 @@ mod tests {
         assert!(a.same_origin(&b));
         assert_eq!(a.origin(), "sftp://u@h");
         assert!(!a.same_origin(&url("sftp://v@h/a")));
+    }
+
+    #[test]
+    fn detects_microsoft_graph_drive_urls() {
+        let root = url("https://graph.microsoft.com/v1.0/drives/b!AbC123");
+        assert!(root.is_graph_drive());
+        assert_eq!(root.graph_drive_parts(), Some(("b!AbC123", "")));
+
+        let nested = url("https://graph.microsoft.com/v1.0/drives/b!AbC123/Documents/Q1/");
+        assert!(nested.is_graph_drive());
+        assert_eq!(
+            nested.graph_drive_parts(),
+            Some(("b!AbC123", "Documents/Q1"))
+        );
+
+        let no_id = url("https://graph.microsoft.com/v1.0/drives/");
+        assert!(!no_id.is_graph_drive());
+
+        let other_host = url("https://dav.example.com/v1.0/drives/b!AbC123");
+        assert!(!other_host.is_graph_drive());
+
+        let plain_http = url("http://graph.microsoft.com/v1.0/drives/b!AbC123");
+        assert!(!plain_http.is_graph_drive());
     }
 }
