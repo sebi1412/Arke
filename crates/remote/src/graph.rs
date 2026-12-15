@@ -30,6 +30,65 @@ const SEGMENT: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'_')
     .remove(b'~');
 
+/// A folder listing paired with any batch-expanded thumbnail URLs for files.
+pub type ListingWithThumbs = (Vec<Entry>, Vec<(String, ThumbnailUrls)>);
+
+/// Fetched thumbnail bytes paired with an optional refreshed URL when a cached URL expired.
+pub type ThumbnailFetch = (Option<Vec<u8>>, Option<(ThumbnailSize, String)>);
+
+/// Desired Microsoft Graph thumbnail size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThumbnailSize {
+    /// Medium (~176px) for grid/list views.
+    Medium,
+    /// Large (~800px) for Preview pane / Quick Look.
+    Large,
+}
+
+impl ThumbnailSize {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Medium => "medium",
+            Self::Large => "large",
+        }
+    }
+}
+
+/// Pre-authenticated thumbnail URLs returned by Microsoft Graph (session-only, never logged).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ThumbnailUrls {
+    /// Medium thumbnail URL (~176px).
+    pub medium: Option<String>,
+    /// Large thumbnail URL (~800px).
+    pub large: Option<String>,
+}
+
+impl ThumbnailUrls {
+    fn pick(&self, size: ThumbnailSize) -> Option<&str> {
+        match size {
+            ThumbnailSize::Medium => self.medium.as_deref().or(self.large.as_deref()),
+            ThumbnailSize::Large => self.large.as_deref().or(self.medium.as_deref()),
+        }
+    }
+
+    const fn is_empty(&self) -> bool {
+        self.medium.is_none() && self.large.is_none()
+    }
+}
+
+/// One thumbnail image object from Graph.
+#[derive(Debug, Deserialize)]
+struct ThumbnailImage {
+    url: Option<String>,
+}
+
+/// One `thumbnailSet` entry returned by `$expand=thumbnails`.
+#[derive(Debug, Deserialize)]
+struct ThumbnailSet {
+    medium: Option<ThumbnailImage>,
+    large: Option<ThumbnailImage>,
+}
+
 /// One `driveItem` returned by Microsoft Graph.
 #[derive(Debug, Deserialize)]
 struct DriveItem {
@@ -42,11 +101,25 @@ struct DriveItem {
     folder: Option<serde::de::IgnoredAny>,
     #[serde(rename = "@microsoft.graph.downloadUrl")]
     download_url: Option<String>,
+    #[serde(default)]
+    thumbnails: Vec<ThumbnailSet>,
 }
 
 impl DriveItem {
     fn is_dir(&self) -> bool {
         self.folder.is_some()
+    }
+
+    fn thumbnail_urls(&self) -> Option<ThumbnailUrls> {
+        if self.is_dir() {
+            return None;
+        }
+        let set = self.thumbnails.first()?;
+        let urls = ThumbnailUrls {
+            medium: set.medium.as_ref().and_then(|t| t.url.clone()),
+            large: set.large.as_ref().and_then(|t| t.url.clone()),
+        };
+        (!urls.is_empty()).then_some(urls)
     }
 
     fn to_entry(&self) -> Entry {
@@ -211,16 +284,28 @@ impl GraphClient {
     /// Returns a [`RemoteError`] if the request fails, authentication is rejected, or the JSON
     /// payload cannot be decoded.
     pub fn list(&self, subpath: &str) -> RemoteResult<Vec<Entry>> {
-        let mut next = Some(item_url(
-            &self.drive_id,
-            subpath,
-            &if encode_subpath(subpath).is_empty() {
-                format!("/children?$select={SELECT_FIELDS}")
-            } else {
-                format!(":/children?$select={SELECT_FIELDS}")
-            },
-        ));
+        let (entries, _) = self.list_with_thumbnails(subpath)?;
+        Ok(entries)
+    }
+
+    /// Lists all items in `subpath` and also captures any batch-expanded thumbnail URLs for files.
+    ///
+    /// # Errors
+    /// Returns a [`RemoteError`] if the request fails, authentication is rejected, or the JSON
+    /// payload cannot be decoded.
+    pub fn list_with_thumbnails(&self, subpath: &str) -> RemoteResult<ListingWithThumbs> {
+        let clean_subpath = encode_subpath(subpath);
+        let prefix = if clean_subpath.is_empty() {
+            "/children"
+        } else {
+            ":/children"
+        };
+        let suffix =
+            format!("{prefix}?$select={SELECT_FIELDS}&$expand=thumbnails($select=medium,large)");
+        let mut next = Some(item_url(&self.drive_id, subpath, &suffix));
         let mut entries = Vec::new();
+        let mut thumbs = Vec::new();
+        let dir_prefix = subpath.trim_matches('/');
         for _ in 0..MAX_PAGES {
             let Some(url) = next.take() else {
                 break;
@@ -228,10 +313,109 @@ impl GraphClient {
             let body = self.get_json(url)?;
             let page: ChildrenPage = serde_json::from_slice(&body)
                 .map_err(|e| RemoteError::Server(format!("invalid Graph listing response: {e}")))?;
-            entries.extend(page.value.iter().map(DriveItem::to_entry));
+            for item in &page.value {
+                if let Some(urls) = item.thumbnail_urls() {
+                    let key = if dir_prefix.is_empty() {
+                        item.name.clone()
+                    } else {
+                        format!("{dir_prefix}/{}", item.name)
+                    };
+                    thumbs.push((key, urls));
+                }
+                entries.push(item.to_entry());
+            }
             next = page.next_link;
         }
-        Ok(entries)
+        Ok((entries, thumbs))
+    }
+
+    /// Fetches a single thumbnail URL from `/root:/{subpath}:/thumbnails/0/{size}`.
+    fn fetch_thumbnail_url(
+        &self,
+        subpath: &str,
+        size: ThumbnailSize,
+    ) -> RemoteResult<Option<String>> {
+        if encode_subpath(subpath).is_empty() {
+            return Ok(None);
+        }
+        let url = item_url(
+            &self.drive_id,
+            subpath,
+            &format!(":/thumbnails/0/{}", size.as_str()),
+        );
+        let mut body = Vec::new();
+        let status = self.transport.send(
+            Request {
+                method: "GET",
+                url,
+                headers: self.auth_headers(),
+                body: Body::Empty,
+                elsewhere: Vec::new(),
+            },
+            &mut body,
+            &mut |_| true,
+        )?;
+        match status {
+            200..=299 => {
+                let img: ThumbnailImage = serde_json::from_slice(&body).map_err(|e| {
+                    RemoteError::Server(format!("invalid Graph thumbnail response: {e}"))
+                })?;
+                Ok(img.url)
+            }
+            404 | 410 => Ok(None),
+            _ => {
+                self.status_err(status, &body)?;
+                Ok(None)
+            }
+        }
+    }
+
+    /// Fetches raw thumbnail bytes from a pre-authenticated CDN URL without sending `Authorization`.
+    /// Returns `Ok(None)` if the CDN URL has expired (`403`/`404`/`410`).
+    fn download_thumbnail_bytes(&self, url: &str) -> RemoteResult<Option<Vec<u8>>> {
+        let mut buf = Vec::new();
+        let status = self.transport.send(
+            Request {
+                method: "GET",
+                url: url.to_owned(),
+                headers: Vec::new(),
+                body: Body::Empty,
+                elsewhere: Vec::new(),
+            },
+            &mut buf,
+            &mut |_| true,
+        )?;
+        match status {
+            200..=299 => Ok(Some(buf)),
+            403 | 404 | 410 => Ok(None),
+            other => Err(RemoteError::Server(format!("HTTP {other}"))),
+        }
+    }
+
+    /// Fetches a file's thumbnail image bytes at `size`.
+    ///
+    /// Uses `cached` when available. If the cached CDN URL is missing or expired (`403`/`404`/`410`),
+    /// retries once via `GET .../thumbnails/0/{size}` and returns the refreshed URL so the caller
+    /// can update its session cache.
+    ///
+    /// # Errors
+    /// Returns a [`RemoteError`] if the Graph metadata call fails with an auth or server error.
+    pub fn fetch_thumbnail(
+        &self,
+        subpath: &str,
+        cached: Option<&ThumbnailUrls>,
+        size: ThumbnailSize,
+    ) -> RemoteResult<ThumbnailFetch> {
+        if let Some(url) = cached.and_then(|c| c.pick(size))
+            && let Some(bytes) = self.download_thumbnail_bytes(url)?
+        {
+            return Ok((Some(bytes), None));
+        }
+        let Some(fresh_url) = self.fetch_thumbnail_url(subpath, size)? else {
+            return Ok((None, None));
+        };
+        let bytes = self.download_thumbnail_bytes(&fresh_url)?;
+        Ok((bytes, Some((size, fresh_url))))
     }
 
     /// Returns metadata for one item at `subpath`.
@@ -465,5 +649,98 @@ mod tests {
         let t404 = FakeTransport::new(vec![(404, "")]);
         let client = GraphClient::new("b!1", "tok", t404);
         assert!(matches!(client.stat("missing"), Err(RemoteError::NotFound)));
+    }
+
+    #[test]
+    fn expands_thumbnails_on_list_and_skips_folders() {
+        let body = r#"{
+            "value": [
+                {"name": "Folder", "folder": {}, "thumbnails": [{"medium": {"url": "https://cdn/ignored"}}]},
+                {
+                    "name": "doc.pdf",
+                    "size": 100,
+                    "file": {},
+                    "thumbnails": [{"medium": {"url": "https://cdn/med"}, "large": {"url": "https://cdn/lrg"}}]
+                }
+            ]
+        }"#;
+        let transport = FakeTransport::new(vec![(200, body)]);
+        let client = GraphClient::new("b!1", "secret-tok", Arc::<FakeTransport>::clone(&transport));
+
+        let (entries, thumbs) = client.list_with_thumbnails("Sub").unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(thumbs.len(), 1);
+        assert_eq!(thumbs[0].0, "Sub/doc.pdf");
+        assert_eq!(thumbs[0].1.medium.as_deref(), Some("https://cdn/med"));
+        assert_eq!(thumbs[0].1.large.as_deref(), Some("https://cdn/lrg"));
+
+        let seen = transport.seen.lock();
+        assert!(
+            seen[0]
+                .url
+                .contains("$expand=thumbnails($select=medium,large)")
+        );
+        drop(seen);
+    }
+
+    #[test]
+    fn thumbnail_uses_cache_strips_auth_and_retries_once_on_403() {
+        let cached = ThumbnailUrls {
+            medium: Some("https://cdn/stale-med".to_owned()),
+            large: Some("https://cdn/good-lrg".to_owned()),
+        };
+
+        // Cache hit: fetches large URL directly without Authorization header.
+        let hit_transport = FakeTransport::new(vec![(200, "img-large")]);
+        let hit_client = GraphClient::new(
+            "b!1",
+            "secret-tok",
+            Arc::<FakeTransport>::clone(&hit_transport),
+        );
+        let (bytes, refreshed) = hit_client
+            .fetch_thumbnail("Sub/doc.pdf", Some(&cached), ThumbnailSize::Large)
+            .unwrap();
+        assert_eq!(bytes.as_deref(), Some(b"img-large".as_slice()));
+        assert!(refreshed.is_none());
+        let hit_seen = hit_transport.seen.lock();
+        assert_eq!(hit_seen.len(), 1);
+        assert_eq!(hit_seen[0].url, "https://cdn/good-lrg");
+        assert!(
+            !hit_seen[0]
+                .headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("Authorization"))
+        );
+        drop(hit_seen);
+
+        // Cache expired (403): retries once via /thumbnails/0/medium, then downloads fresh URL without auth.
+        let retry_transport = FakeTransport::new(vec![
+            (403, ""),
+            (200, r#"{"url": "https://cdn/fresh-med"}"#),
+            (200, "img-fresh"),
+        ]);
+        let retry_client = GraphClient::new(
+            "b!1",
+            "secret-tok",
+            Arc::<FakeTransport>::clone(&retry_transport),
+        );
+        let (bytes, refreshed) = retry_client
+            .fetch_thumbnail("Sub/doc.pdf", Some(&cached), ThumbnailSize::Medium)
+            .unwrap();
+        assert_eq!(bytes.as_deref(), Some(b"img-fresh".as_slice()));
+        assert_eq!(
+            refreshed,
+            Some((ThumbnailSize::Medium, "https://cdn/fresh-med".to_owned()))
+        );
+        let retry_seen = retry_transport.seen.lock();
+        assert_eq!(retry_seen.len(), 3);
+        assert!(retry_seen[1].url.contains(":/thumbnails/0/medium"));
+        assert!(
+            !retry_seen[2]
+                .headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("Authorization"))
+        );
+        drop(retry_seen);
     }
 }

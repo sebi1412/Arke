@@ -562,7 +562,39 @@ fn load_archive(
 }
 
 /// Read and decode on a background thread.
+/// Falls back to a `large` Microsoft Graph thumbnail for Graph drive files when the normal
+/// preview path returns nothing or fails (e.g. PDFs, Office docs, videos, or unsupported types).
+fn graph_preview_fallback(shell: &dyn Shell, path: &Path, entry: &Entry) -> Option<PreviewData> {
+    if entry.is_dir_like()
+        || !arke_core::remote::RemoteUrl::from_path(path).is_some_and(|u| u.is_graph_drive())
+    {
+        return None;
+    }
+    let bytes = shell.preview_thumbnail(path).ok().flatten()?;
+    let photo = arke_core::thumbs::decode_photo(&bytes, IMAGE_SIDE).ok()?;
+    Some(picture_data(photo.image))
+}
+
 pub(super) fn load(
+    fs: &dyn Fs,
+    shell: &dyn Shell,
+    path: &Path,
+    entry: &Entry,
+    show_hidden: bool,
+    sort: arke_core::SortSpec,
+    pdf_target: (u32, u32),
+    svg: &gpui::SvgRenderer,
+) -> PreviewData {
+    let data = load_inner(fs, shell, path, entry, show_hidden, sort, pdf_target, svg);
+    if matches!(data, PreviewData::Nothing | PreviewData::Unreadable(_))
+        && let Some(fallback) = graph_preview_fallback(shell, path, entry)
+    {
+        return fallback;
+    }
+    data
+}
+
+fn load_inner(
     fs: &dyn Fs,
     shell: &dyn Shell,
     path: &Path,

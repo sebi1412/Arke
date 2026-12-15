@@ -15,7 +15,7 @@ use sha2::Digest as _;
 use crate::creds::SecretStore;
 use crate::dav::{DavClient, Transport};
 use crate::error::{HostKey, RemoteError, RemoteResult};
-use crate::graph::GraphClient;
+use crate::graph::{GraphClient, ThumbnailSize, ThumbnailUrls};
 use crate::known_hosts::KnownHosts;
 use crate::mtp::{Device, Portable};
 use crate::sftp::{self, SftpConn, SshAuth};
@@ -76,6 +76,8 @@ pub struct Remotes {
     session: Mutex<HashMap<String, String>>,
     /// Session-only bearer tokens for Microsoft Graph drives, by origin (never saved to disk).
     tokens: Mutex<HashMap<String, String>>,
+    /// Session-only Graph thumbnail URLs keyed by `(drive_id, subpath)` (never saved to disk).
+    graph_thumbs: Mutex<HashMap<(String, String), ThumbnailUrls>>,
     /// SFTP key files, by origin.
     key_files: Mutex<HashMap<String, PathBuf>>,
     /// Origins the user allowed to sign in over plain http (Basic auth, password unencrypted).
@@ -132,6 +134,7 @@ impl Remotes {
             cache_dir: config.cache_dir,
             session: Mutex::default(),
             tokens: Mutex::default(),
+            graph_thumbs: Mutex::default(),
             key_files: Mutex::default(),
             insecure: Mutex::default(),
             redirects: Mutex::default(),
@@ -176,6 +179,7 @@ impl Remotes {
     /// Clears any session-only Bearer token stored for `url`'s origin.
     pub fn clear_session_token(&self, url: &RemoteUrl) {
         self.tokens.lock().remove(&url.origin());
+        self.graph_thumbs.lock().clear();
     }
 
     fn graph(&self, url: &RemoteUrl) -> RemoteResult<(GraphClient, String)> {
@@ -378,11 +382,39 @@ impl Remotes {
     /// The small picture a phone has of one of its photos or videos (#1009), without downloading
     /// the file; `None` when it has none, and for servers.
     pub fn thumbnail(&self, url: &RemoteUrl) -> RemoteResult<Option<Vec<u8>>> {
+        self.thumbnail_sized(url, ThumbnailSize::Medium)
+    }
+
+    /// Fetches a thumbnail at the requested size for phones (`mtp://`) or Graph drives.
+    pub fn thumbnail_sized(
+        &self,
+        url: &RemoteUrl,
+        size: ThumbnailSize,
+    ) -> RemoteResult<Option<Vec<u8>>> {
         if url.scheme.is_mtp() {
-            self.portable.thumbnail(&url.host, &url.path)
-        } else {
-            Ok(None)
+            return self.portable.thumbnail(&url.host, &url.path);
         }
+        if url.is_graph_drive() {
+            let Some((drive_id, _)) = url.graph_drive_parts() else {
+                return Ok(None);
+            };
+            let drive_id = drive_id.to_owned();
+            let (client, subpath) = self.graph(url)?;
+            let cache_key = (drive_id, subpath.clone());
+            let cached = self.graph_thumbs.lock().get(&cache_key).cloned();
+            let (bytes, refreshed) = client.fetch_thumbnail(&subpath, cached.as_ref(), size)?;
+            if let Some((refreshed_size, fresh_url)) = refreshed {
+                let mut map = self.graph_thumbs.lock();
+                let entry = map.entry(cache_key).or_default();
+                match refreshed_size {
+                    ThumbnailSize::Medium => entry.medium = Some(fresh_url),
+                    ThumbnailSize::Large => entry.large = Some(fresh_url),
+                }
+                drop(map);
+            }
+            return Ok(bytes);
+        }
+        Ok(None)
     }
 
     /// Lists a folder: the items whose names are [`plain_name`]s, the others skipped (and
@@ -406,8 +438,19 @@ impl Remotes {
             return Ok(objects.iter().map(crate::mtp::Object::entry).collect());
         }
         if url.is_graph_drive() {
+            let Some((drive_id, _)) = url.graph_drive_parts() else {
+                return Err(RemoteError::NotFound);
+            };
+            let drive_id = drive_id.to_owned();
             let (client, subpath) = self.graph(url)?;
-            return client.list(&subpath);
+            let (entries, thumbs) = client.list_with_thumbnails(&subpath)?;
+            if !thumbs.is_empty() {
+                let mut map = self.graph_thumbs.lock();
+                for (path, urls) in thumbs {
+                    map.insert((drive_id.clone(), path), urls);
+                }
+            }
+            return Ok(entries);
         }
         if url.scheme.is_dav() {
             return self.dav(url).list(&url.path);

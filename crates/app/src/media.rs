@@ -479,8 +479,10 @@ impl MediaKey {
     /// `thumbnails`, until it turns out to have none; else the type's icon.
     pub(crate) fn unread(dir: &Path, entry: &Entry, thumbnails: bool) -> Option<Self> {
         if thumbnails
-            && can_device_thumbnail(entry)
-            && arke_core::remote::RemoteUrl::from_path(dir).is_some_and(|url| url.scheme.is_mtp())
+            && entry.kind == arke_core::EntryKind::File
+            && arke_core::remote::RemoteUrl::from_path(dir).is_some_and(|url| {
+                (url.scheme.is_mtp() && can_device_thumbnail(entry)) || url.is_graph_drive()
+            })
         {
             let path = dir.join(&*entry.name);
             if !has_no_preview(&path, entry) {

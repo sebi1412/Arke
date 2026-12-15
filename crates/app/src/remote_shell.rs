@@ -1601,6 +1601,13 @@ impl Shell for RemoteShell {
     fn device_thumbnail(&self, path: &Path) -> Result<Option<Vec<u8>>, ShellError> {
         remote(path).map_or(Ok(None), |url| Ok(self.remotes.thumbnail(&url)?))
     }
+    fn preview_thumbnail(&self, path: &Path) -> Result<Option<Vec<u8>>, ShellError> {
+        remote(path).map_or(Ok(None), |url| {
+            Ok(self
+                .remotes
+                .thumbnail_sized(&url, arke_remote::graph::ThumbnailSize::Large)?)
+        })
+    }
     fn media_details(
         &self,
         path: &Path,

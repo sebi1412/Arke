@@ -1465,6 +1465,13 @@ pub(crate) trait Shell: Send + Sync + 'static {
         Ok(None)
     }
 
+    /// A larger thumbnail for previews / Quick Look on a remote Graph drive, undecoded.
+    /// Background thread. `Ok(None)`: none available or not a Graph drive.
+    fn preview_thumbnail(&self, path: &Path) -> Result<Option<Vec<u8>>, ShellError> {
+        let _ = path;
+        Ok(None)
+    }
+
     /// A video's or audio file's details (frame size, length, bitrate), from the system's
     /// property handlers in a separate process, like [`Shell::video_thumbnail`]. Background
     /// thread. `Ok(None)`: nothing known. `Err`: the process can't start.
