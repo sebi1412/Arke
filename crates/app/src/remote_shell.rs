@@ -201,6 +201,12 @@ fn copy_between(
     if sink.cancelled() {
         return Err(RemoteError::Cancelled);
     }
+    if from.is_graph_drive() && to.is_graph_drive() {
+        remotes.copy_graph(from, to)?;
+        sink.add_bytes(entry.size);
+        sink.item_done();
+        return Ok(true);
+    }
     match entry.kind {
         EntryKind::Dir => {
             match remotes.mkdir(to) {

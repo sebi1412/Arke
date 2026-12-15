@@ -5,7 +5,7 @@
 //! `@microsoft.graph.downloadUrl` responses are fetched without the Graph `Authorization` header
 //! so the bearer token is never sent to SharePoint CDN hosts.
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -22,6 +22,30 @@ const GRAPH_BASE: &str = "https://graph.microsoft.com/v1.0/drives";
 const SELECT_FIELDS: &str = "id,name,size,lastModifiedDateTime,folder,file,webUrl";
 /// Defensive cap on `@odata.nextLink` pages so a misbehaving server cannot loop forever.
 const MAX_PAGES: usize = 500;
+/// Maximum file size uploaded in a single Graph `PUT .../content` request (4 MiB).
+const SIMPLE_UPLOAD_MAX: u64 = 4 * 1024 * 1024;
+/// Chunk size for resumable upload sessions (5 MiB, a multiple of Graph's 320 KiB requirement).
+const UPLOAD_CHUNK_SIZE: usize = 5 * 1024 * 1024;
+
+/// Defensive cap on async Graph copy monitor polls (40 × 250 ms = 10 s).
+const COPY_POLL_MAX: usize = 40;
+/// Delay between async Graph copy monitor polls.
+const COPY_POLL_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Response body returned by Graph's async copy monitor URL.
+#[derive(Debug, Deserialize)]
+struct CopyMonitor {
+    #[serde(default)]
+    status: String,
+    error: Option<GraphErrorDetail>,
+}
+
+/// Response from `POST .../createUploadSession`.
+#[derive(Debug, Deserialize)]
+struct UploadSession {
+    #[serde(rename = "uploadUrl")]
+    upload_url: String,
+}
 
 /// Characters left as they are in a Graph path segment (RFC 3986 unreserved).
 const SEGMENT: &AsciiSet = &NON_ALPHANUMERIC
@@ -231,6 +255,30 @@ fn is_inside_subpath(scope: &str, item_subpath: &str) -> bool {
 fn encode_search_query(query: &str) -> String {
     let escaped = query.trim().replace('\'', "''");
     utf8_percent_encode(&escaped, SEGMENT).to_string()
+}
+
+/// Whether `subpath` is the drive root or inside the virtual `recent/...` folder (not writable).
+fn is_read_only_subpath(subpath: &str) -> bool {
+    let trimmed = subpath.trim_matches('/');
+    let first = trimmed.split('/').next().unwrap_or_default();
+    trimmed.is_empty() || first.eq_ignore_ascii_case("recent")
+}
+
+/// Builds a Graph `parentReference` JSON object (uses `"id": "root"` at the drive root so
+/// OneDrive Personal and SharePoint both accept it).
+fn parent_reference_json(drive_id: &str, parent: &str) -> serde_json::Value {
+    let clean = parent.trim_matches('/');
+    if clean.is_empty() {
+        serde_json::json!({
+            "driveId": drive_id,
+            "id": "root",
+        })
+    } else {
+        serde_json::json!({
+            "driveId": drive_id,
+            "path": format!("/drives/{drive_id}/root:/{clean}"),
+        })
+    }
 }
 
 /// Only allow `https://` URLs to be opened in the browser.
@@ -724,6 +772,424 @@ impl GraphClient {
         }
     }
 
+    /// Uploads `len` bytes from `reader` to `subpath`, returning any `https://` `webUrl`
+    /// Graph reports for the created/replaced item.
+    ///
+    /// Files up to 4 MiB use a single `PUT .../content`. Larger files use a resumable
+    /// `createUploadSession` with 5 MiB chunks uploaded without the Graph `Authorization` header.
+    /// Rejects the drive root and the virtual `recent/...` folder as read-only.
+    ///
+    /// # Errors
+    /// Returns a [`RemoteError`] if the path is read-only, the upload fails, or it is cancelled.
+    pub fn upload(
+        &self,
+        subpath: &str,
+        reader: &mut dyn Read,
+        len: u64,
+        progress: Progress<'_>,
+    ) -> RemoteResult<Option<String>> {
+        let trimmed = subpath.trim_matches('/');
+        let first_seg = trimmed.split('/').next().unwrap_or_default();
+        if trimmed.is_empty() || first_seg.eq_ignore_ascii_case("recent") {
+            return Err(RemoteError::ReadOnly);
+        }
+        if len <= SIMPLE_UPLOAD_MAX {
+            self.upload_simple(trimmed, reader, len, progress)
+        } else {
+            self.upload_chunked(trimmed, reader, len, progress)
+        }
+    }
+
+    fn upload_simple(
+        &self,
+        subpath: &str,
+        reader: &mut dyn Read,
+        len: u64,
+        progress: Progress<'_>,
+    ) -> RemoteResult<Option<String>> {
+        let url = item_url(
+            &self.drive_id,
+            subpath,
+            ":/content?@microsoft.graph.conflictBehavior=replace",
+        );
+        let mut resp = Vec::new();
+        let status = self.transport.send(
+            Request {
+                method: "PUT",
+                url,
+                headers: self.auth_headers(),
+                body: Body::Stream { reader, len },
+                elsewhere: Vec::new(),
+            },
+            &mut resp,
+            progress,
+        )?;
+        match status {
+            200..=299 => {
+                let item: Option<DriveItem> = serde_json::from_slice(&resp).ok();
+                Ok(item.and_then(|i| i.https_web_url()))
+            }
+            409 | 412 => Err(RemoteError::Exists),
+            _ => {
+                self.status_err(status, &resp)?;
+                Ok(None)
+            }
+        }
+    }
+
+    fn cancel_upload_session(&self, upload_url: &str) {
+        let mut sink = std::io::sink();
+        let _ = self.transport.send(
+            Request {
+                method: "DELETE",
+                url: upload_url.to_owned(),
+                headers: Vec::new(),
+                body: Body::Empty,
+                elsewhere: Vec::new(),
+            },
+            &mut sink,
+            &mut |_| true,
+        );
+    }
+
+    fn upload_chunked(
+        &self,
+        subpath: &str,
+        reader: &mut dyn Read,
+        len: u64,
+        progress: Progress<'_>,
+    ) -> RemoteResult<Option<String>> {
+        let url = item_url(&self.drive_id, subpath, ":/createUploadSession");
+        let body = br#"{"item":{"@microsoft.graph.conflictBehavior":"replace"}}"#;
+        let mut headers = self.auth_headers();
+        headers.push(("Content-Type", "application/json".to_owned()));
+        let mut resp = Vec::new();
+        let status = self.transport.send(
+            Request {
+                method: "POST",
+                url,
+                headers,
+                body: Body::Bytes(body),
+                elsewhere: Vec::new(),
+            },
+            &mut resp,
+            &mut |_| true,
+        )?;
+        self.status_err(status, &resp)?;
+        let session: UploadSession = serde_json::from_slice(&resp)
+            .map_err(|e| RemoteError::Server(format!("invalid Graph upload session: {e}")))?;
+
+        let mut buf = vec![0u8; UPLOAD_CHUNK_SIZE];
+        let mut offset = 0u64;
+        while offset < len {
+            let want = usize::try_from((len - offset).min(UPLOAD_CHUNK_SIZE as u64))
+                .unwrap_or(UPLOAD_CHUNK_SIZE);
+            let mut filled = 0usize;
+            while filled < want {
+                let n = reader.read(&mut buf[filled..want])?;
+                if n == 0 {
+                    break;
+                }
+                filled += n;
+            }
+            if filled == 0 {
+                break;
+            }
+            let end = offset + filled as u64 - 1;
+            let chunk_headers = vec![
+                ("Content-Range", format!("bytes {offset}-{end}/{len}")),
+                ("Content-Length", filled.to_string()),
+            ];
+            let mut chunk_resp = Vec::new();
+            let base = offset;
+            let mut cancelled = false;
+            let sent = self.transport.send(
+                Request {
+                    method: "PUT",
+                    url: session.upload_url.clone(),
+                    headers: chunk_headers,
+                    body: Body::Bytes(&buf[..filled]),
+                    elsewhere: Vec::new(),
+                },
+                &mut chunk_resp,
+                &mut |got| {
+                    if progress(base + got) {
+                        true
+                    } else {
+                        cancelled = true;
+                        false
+                    }
+                },
+            );
+            if cancelled {
+                self.cancel_upload_session(&session.upload_url);
+                return Err(RemoteError::Cancelled);
+            }
+            let chunk_status = sent?;
+            if matches!(chunk_status, 200 | 201) {
+                let item: Option<DriveItem> = serde_json::from_slice(&chunk_resp).ok();
+                return Ok(item.and_then(|i| i.https_web_url()));
+            }
+            if !matches!(chunk_status, 200..=299) {
+                self.cancel_upload_session(&session.upload_url);
+                self.status_err(chunk_status, &chunk_resp)?;
+            }
+            offset += filled as u64;
+            if !progress(offset) {
+                self.cancel_upload_session(&session.upload_url);
+                return Err(RemoteError::Cancelled);
+            }
+        }
+        Ok(None)
+    }
+
+    /// Polls a Graph async copy monitor URL (without sending `Authorization`) until completion,
+    /// failure, or timeout.
+    fn poll_copy_monitor(&self, monitor_url: &str) -> RemoteResult<()> {
+        for _ in 0..COPY_POLL_MAX {
+            std::thread::sleep(COPY_POLL_INTERVAL);
+            let mut body = Vec::new();
+            let status = self.transport.send(
+                Request {
+                    method: "GET",
+                    url: monitor_url.to_owned(),
+                    headers: Vec::new(),
+                    body: Body::Empty,
+                    elsewhere: Vec::new(),
+                },
+                &mut body,
+                &mut |_| true,
+            )?;
+            if !matches!(status, 200..=299) {
+                let msg = parse_error_message(status, &body);
+                log::warn!("graph copy monitor failed: {msg}");
+                return Err(RemoteError::Server(msg));
+            }
+            let Ok(monitor) = serde_json::from_slice::<CopyMonitor>(&body) else {
+                continue;
+            };
+            match monitor.status.as_str() {
+                "completed" => return Ok(()),
+                "failed" | "deleteFailed" => {
+                    let msg = monitor
+                        .error
+                        .and_then(|e| e.message)
+                        .unwrap_or_else(|| "Graph copy failed".to_owned());
+                    log::warn!("graph copy monitor reported {}: {msg}", monitor.status);
+                    return Err(RemoteError::Server(msg));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Creates a folder at `subpath` on Microsoft Graph.
+    ///
+    /// # Errors
+    /// Returns a [`RemoteError`] if the path is read-only (`recent/...`), already exists, or Graph rejects it.
+    pub fn mkdir(&self, subpath: &str) -> RemoteResult<()> {
+        if is_read_only_subpath(subpath) {
+            return Err(RemoteError::ReadOnly);
+        }
+        let trimmed = subpath.trim_matches('/');
+        let (parent, name) = match trimmed.rsplit_once('/') {
+            Some((p, n)) => (p, n),
+            None => ("", trimmed),
+        };
+        let suffix = if encode_subpath(parent).is_empty() {
+            "/children"
+        } else {
+            ":/children"
+        };
+        let url = item_url(&self.drive_id, parent, suffix);
+        let payload = serde_json::json!({
+            "name": name,
+            "folder": {},
+        });
+        let body = serde_json::to_vec(&payload)
+            .map_err(|e| RemoteError::Server(format!("failed to encode Graph mkdir body: {e}")))?;
+        let mut headers = self.auth_headers();
+        headers.push(("Content-Type", "application/json".to_owned()));
+        let mut resp = Vec::new();
+        let status = self.transport.send(
+            Request {
+                method: "POST",
+                url,
+                headers,
+                body: Body::Bytes(&body),
+                elsewhere: Vec::new(),
+            },
+            &mut resp,
+            &mut |_| true,
+        )?;
+        match status {
+            200..=299 => Ok(()),
+            409 | 412 => Err(RemoteError::Exists),
+            _ => self.status_err(status, &resp),
+        }
+    }
+
+    /// Renames or moves a file or folder on Microsoft Graph via `PATCH`.
+    ///
+    /// # Errors
+    /// Returns a [`RemoteError`] if either path is read-only (`recent/...`), already exists, or Graph rejects it.
+    pub fn rename_or_move(
+        &self,
+        src_subpath: &str,
+        dest_drive_id: &str,
+        dest_subpath: &str,
+    ) -> RemoteResult<()> {
+        if is_read_only_subpath(src_subpath) || is_read_only_subpath(dest_subpath) {
+            return Err(RemoteError::ReadOnly);
+        }
+        let src = src_subpath.trim_matches('/');
+        let dst = dest_subpath.trim_matches('/');
+        let (src_parent, src_name) = match src.rsplit_once('/') {
+            Some((p, n)) => (p, n),
+            None => ("", src),
+        };
+        let (dst_parent, dst_name) = match dst.rsplit_once('/') {
+            Some((p, n)) => (p, n),
+            None => ("", dst),
+        };
+        let mut map = serde_json::Map::new();
+        if dst_name != src_name {
+            map.insert(
+                "name".to_owned(),
+                serde_json::Value::String(dst_name.to_owned()),
+            );
+        }
+        if dest_drive_id != self.drive_id || !dst_parent.eq_ignore_ascii_case(src_parent) {
+            map.insert(
+                "parentReference".to_owned(),
+                parent_reference_json(dest_drive_id, dst_parent),
+            );
+        }
+        if map.is_empty() {
+            return Ok(());
+        }
+        let body = serde_json::to_vec(&serde_json::Value::Object(map))
+            .map_err(|e| RemoteError::Server(format!("failed to encode Graph patch body: {e}")))?;
+        let url = item_url(&self.drive_id, src, "");
+        let mut headers = self.auth_headers();
+        headers.push(("Content-Type", "application/json".to_owned()));
+        let mut resp = Vec::new();
+        let status = self.transport.send(
+            Request {
+                method: "PATCH",
+                url,
+                headers,
+                body: Body::Bytes(&body),
+                elsewhere: Vec::new(),
+            },
+            &mut resp,
+            &mut |_| true,
+        )?;
+        match status {
+            200..=299 => Ok(()),
+            409 | 412 => Err(RemoteError::Exists),
+            _ => self.status_err(status, &resp),
+        }
+    }
+
+    /// Deletes a file or folder on Microsoft Graph (sends it to the SharePoint/OneDrive Recycle Bin).
+    ///
+    /// # Errors
+    /// Returns a [`RemoteError`] if the path is read-only (`recent/...`) or Graph rejects the delete.
+    pub fn delete(&self, subpath: &str) -> RemoteResult<()> {
+        if is_read_only_subpath(subpath) {
+            return Err(RemoteError::ReadOnly);
+        }
+        let url = item_url(&self.drive_id, subpath.trim_matches('/'), "");
+        let mut resp = Vec::new();
+        let status = self.transport.send(
+            Request {
+                method: "DELETE",
+                url,
+                headers: self.auth_headers(),
+                body: Body::Empty,
+                elsewhere: Vec::new(),
+            },
+            &mut resp,
+            &mut |_| true,
+        )?;
+        match status {
+            200..=299 => Ok(()),
+            _ => self.status_err(status, &resp),
+        }
+    }
+
+    /// Copies a file or folder server-side on Microsoft Graph to `(dest_drive_id, dest_subpath)`.
+    ///
+    /// Uses `@microsoft.graph.conflictBehavior=rename` so same-folder paste succeeds without
+    /// collision errors. When Graph returns `202 Accepted` with a `Location` monitor URL, polls
+    /// until the copy completes so the destination folder shows the new item immediately.
+    ///
+    /// # Errors
+    /// Returns a [`RemoteError`] if either path is invalid/read-only (`recent/...`) or Graph rejects the copy.
+    pub fn copy_item(
+        &self,
+        src_subpath: &str,
+        dest_drive_id: &str,
+        dest_subpath: &str,
+    ) -> RemoteResult<()> {
+        let src = src_subpath.trim_matches('/');
+        let dst = dest_subpath.trim_matches('/');
+        let src_first = src.split('/').next().unwrap_or_default();
+        let dst_first = dst.split('/').next().unwrap_or_default();
+        if src.is_empty()
+            || dst.is_empty()
+            || src_first.eq_ignore_ascii_case("recent")
+            || dst_first.eq_ignore_ascii_case("recent")
+        {
+            return Err(RemoteError::ReadOnly);
+        }
+        let (dest_parent, dest_name) = match dst.rsplit_once('/') {
+            Some((parent, name)) => (parent, name),
+            None => ("", dst),
+        };
+        let parent_ref = parent_reference_json(dest_drive_id, dest_parent);
+        let payload = serde_json::json!({
+            "parentReference": parent_ref,
+            "name": dest_name,
+        });
+        let body = serde_json::to_vec(&payload)
+            .map_err(|e| RemoteError::Server(format!("failed to encode Graph copy body: {e}")))?;
+        let url = item_url(&self.drive_id, src, ":/copy");
+        let mut headers = self.auth_headers();
+        headers.push(("Content-Type", "application/json".to_owned()));
+        let mut resp = Vec::new();
+        let (status, location) = self.transport.send_with_location(
+            Request {
+                method: "POST",
+                url,
+                headers,
+                body: Body::Bytes(&body),
+                elsewhere: Vec::new(),
+            },
+            &mut resp,
+            &mut |_| true,
+        )?;
+        match status {
+            200 | 201 => Ok(()),
+            202 => {
+                if let Some(monitor_url) = location.filter(|u| is_https_url(u)) {
+                    self.poll_copy_monitor(&monitor_url)?;
+                }
+                Ok(())
+            }
+            409 | 412 => Err(RemoteError::Exists),
+            _ => {
+                log::warn!(
+                    "graph copy POST failed: {} (src={src:?}, dst={dst:?})",
+                    parse_error_message(status, &resp)
+                );
+                self.status_err(status, &resp)
+            }
+        }
+    }
+
     /// Streams the full file at `subpath` into `out`.
     ///
     /// The download URL is fetched without the Graph `Authorization` header.
@@ -771,15 +1237,34 @@ mod tests {
         headers: Vec<(&'static str, String)>,
     }
 
+    type MockResponse = (u16, Option<String>, Vec<u8>);
+
     struct FakeTransport {
-        responses: Mutex<VecDeque<(u16, Vec<u8>)>>,
+        responses: Mutex<VecDeque<MockResponse>>,
         seen: Mutex<Vec<RecordedRequest>>,
     }
 
     impl FakeTransport {
         fn new(responses: Vec<(u16, impl Into<Vec<u8>>)>) -> Arc<Self> {
             Arc::new(Self {
-                responses: Mutex::new(responses.into_iter().map(|(s, b)| (s, b.into())).collect()),
+                responses: Mutex::new(
+                    responses
+                        .into_iter()
+                        .map(|(s, b)| (s, None, b.into()))
+                        .collect(),
+                ),
+                seen: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn with_locations(responses: Vec<(u16, Option<&str>, impl Into<Vec<u8>>)>) -> Arc<Self> {
+            Arc::new(Self {
+                responses: Mutex::new(
+                    responses
+                        .into_iter()
+                        .map(|(s, l, b)| (s, l.map(ToOwned::to_owned), b.into()))
+                        .collect(),
+                ),
                 seen: Mutex::new(Vec::new()),
             })
         }
@@ -792,19 +1277,29 @@ mod tests {
             out: &mut dyn Write,
             progress: Progress<'_>,
         ) -> RemoteResult<u16> {
+            self.send_with_location(request, out, progress)
+                .map(|(s, _)| s)
+        }
+
+        fn send_with_location(
+            &self,
+            request: Request<'_>,
+            out: &mut dyn Write,
+            progress: Progress<'_>,
+        ) -> RemoteResult<(u16, Option<String>)> {
             self.seen.lock().push(RecordedRequest {
                 method: request.method,
                 url: request.url,
                 headers: request.headers,
             });
-            let (status, body) = self
+            let (status, location, body) = self
                 .responses
                 .lock()
                 .pop_front()
                 .ok_or_else(|| RemoteError::Server("no mock response".to_owned()))?;
             out.write_all(&body)?;
             let _ = progress(body.len() as u64);
-            Ok(status)
+            Ok((status, location))
         }
     }
 
@@ -1180,5 +1675,222 @@ mod tests {
             "https://graph.microsoft.com/v1.0/me/drive/recent"
         );
         drop(fallback_seen);
+    }
+
+    #[test]
+    fn uploads_small_file_with_conflict_behavior_and_rejects_recent() {
+        let resp = r#"{"id":"1","name":"note.txt","size":5,"file":{},"webUrl":"https://contoso.sharepoint.com/note.txt"}"#;
+        let transport = FakeTransport::new(vec![(201, resp)]);
+        let client = GraphClient::new("b!1", "tok", Arc::<FakeTransport>::clone(&transport));
+
+        let mut data = std::io::Cursor::new(b"hello");
+        let web_url = client
+            .upload("Docs/note.txt", &mut data, 5, &mut |_| true)
+            .unwrap();
+        assert_eq!(
+            web_url.as_deref(),
+            Some("https://contoso.sharepoint.com/note.txt")
+        );
+        let seen = transport.seen.lock();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].method, "PUT");
+        assert!(
+            seen[0]
+                .url
+                .contains(":/content?@microsoft.graph.conflictBehavior=replace")
+        );
+        assert!(seen[0].headers.iter().any(|(k, _)| *k == "Authorization"));
+        drop(seen);
+
+        let mut empty = std::io::empty();
+        assert!(matches!(
+            client.upload("recent/note.txt", &mut empty, 0, &mut |_| true),
+            Err(RemoteError::ReadOnly)
+        ));
+    }
+
+    #[test]
+    fn uploads_large_file_via_chunked_session_without_auth_header() {
+        let total = SIMPLE_UPLOAD_MAX + 1024;
+        let payload = vec![b'x'; usize::try_from(total).unwrap()];
+        let session = r#"{"uploadUrl":"https://contoso.sharepoint.com/_upload?temp=abc"}"#;
+        let final_item = r#"{"id":"2","name":"big.bin","file":{},"webUrl":"https://contoso.sharepoint.com/big.bin"}"#;
+        let transport = FakeTransport::new(vec![(200, session), (201, final_item)]);
+        let client = GraphClient::new("b!1", "tok", Arc::<FakeTransport>::clone(&transport));
+
+        let mut reader = std::io::Cursor::new(&payload);
+        let web_url = client
+            .upload("Docs/big.bin", &mut reader, total, &mut |_| true)
+            .unwrap();
+        assert_eq!(
+            web_url.as_deref(),
+            Some("https://contoso.sharepoint.com/big.bin")
+        );
+
+        let seen = transport.seen.lock();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].method, "POST");
+        assert!(seen[0].url.ends_with(":/createUploadSession"));
+        assert!(seen[0].headers.iter().any(|(k, _)| *k == "Authorization"));
+
+        assert_eq!(seen[1].method, "PUT");
+        assert_eq!(
+            seen[1].url,
+            "https://contoso.sharepoint.com/_upload?temp=abc"
+        );
+        assert!(
+            !seen[1]
+                .headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("Authorization")),
+            "uploadUrl must not receive Graph Authorization header"
+        );
+        let expected_range = format!("bytes 0-{}/{total}", total - 1);
+        assert!(
+            seen[1]
+                .headers
+                .iter()
+                .any(|(k, v)| *k == "Content-Range" && *v == expected_range)
+        );
+        drop(seen);
+    }
+
+    #[test]
+    fn copies_item_server_side_and_rejects_recent() {
+        let transport = FakeTransport::with_locations(vec![
+            (
+                202,
+                Some("https://contoso.sharepoint.com/_api/copy/status?id=1"),
+                "",
+            ),
+            (200, None, r#"{"status":"inProgress"}"#),
+            (200, None, r#"{"status":"completed"}"#),
+        ]);
+        let client = GraphClient::new("b!src", "tok", Arc::<FakeTransport>::clone(&transport));
+
+        client
+            .copy_item("Docs/a.pdf", "b!dst", "Archive/2026/b.pdf")
+            .unwrap();
+        let seen = transport.seen.lock();
+        assert_eq!(seen.len(), 3);
+        assert_eq!(seen[0].method, "POST");
+        assert_eq!(
+            seen[0].url,
+            "https://graph.microsoft.com/v1.0/drives/b%21src/root:/Docs/a.pdf:/copy"
+        );
+        assert!(seen[0].headers.iter().any(|(k, _)| *k == "Authorization"));
+        assert_eq!(seen[1].method, "GET");
+        assert!(
+            !seen[1]
+                .headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("Authorization")),
+            "copy monitor URL must not receive Graph Authorization header"
+        );
+        drop(seen);
+
+        assert!(matches!(
+            client.copy_item("Docs/a.pdf", "b!dst", "recent/a.pdf"),
+            Err(RemoteError::ReadOnly)
+        ));
+    }
+
+    #[test]
+    fn supports_mkdir_rename_move_and_delete() {
+        let transport = FakeTransport::new(vec![(201, "{}"), (200, "{}"), (200, "{}"), (204, "")]);
+        let client = GraphClient::new("b!1", "tok", Arc::<FakeTransport>::clone(&transport));
+
+        client.mkdir("Docs/New Folder").unwrap();
+        client
+            .rename_or_move("Docs/a.txt", "b!1", "Docs/b.txt")
+            .unwrap();
+        client
+            .rename_or_move("Docs/b.txt", "b!1", "Archive/b.txt")
+            .unwrap();
+        client.delete("Archive/b.txt").unwrap();
+
+        let seen = transport.seen.lock();
+        assert_eq!(seen[0].method, "POST");
+        assert_eq!(
+            seen[0].url,
+            "https://graph.microsoft.com/v1.0/drives/b%211/root:/Docs:/children"
+        );
+        assert_eq!(seen[1].method, "PATCH");
+        assert_eq!(
+            seen[1].url,
+            "https://graph.microsoft.com/v1.0/drives/b%211/root:/Docs/a.txt"
+        );
+        assert_eq!(seen[2].method, "PATCH");
+        assert_eq!(seen[3].method, "DELETE");
+        assert_eq!(
+            seen[3].url,
+            "https://graph.microsoft.com/v1.0/drives/b%211/root:/Archive/b.txt"
+        );
+        drop(seen);
+
+        assert!(matches!(
+            client.mkdir("recent/x"),
+            Err(RemoteError::ReadOnly)
+        ));
+        assert!(matches!(
+            client.delete("recent/x"),
+            Err(RemoteError::ReadOnly)
+        ));
+        assert!(matches!(
+            client.rename_or_move("recent/x", "b!1", "Docs/x"),
+            Err(RemoteError::ReadOnly)
+        ));
+    }
+
+    #[test]
+    fn supports_mkdir_rename_move_and_delete() {
+        let transport = FakeTransport::new(vec![
+            (201, "{}"),
+            (200, "{}"),
+            (200, "{}"),
+            (204, ""),
+        ]);
+        let client = GraphClient::new("b!1", "tok", Arc::<FakeTransport>::clone(&transport));
+
+        client.mkdir("Docs/New Folder").unwrap();
+        client
+            .rename_or_move("Docs/a.txt", "b!1", "Docs/b.txt")
+            .unwrap();
+        client
+            .rename_or_move("Docs/b.txt", "b!1", "Archive/b.txt")
+            .unwrap();
+        client.delete("Archive/b.txt").unwrap();
+
+        let seen = transport.seen.lock();
+        assert_eq!(seen[0].method, "POST");
+        assert_eq!(
+            seen[0].url,
+            "https://graph.microsoft.com/v1.0/drives/b%211/root:/Docs:/children"
+        );
+        assert_eq!(seen[1].method, "PATCH");
+        assert_eq!(
+            seen[1].url,
+            "https://graph.microsoft.com/v1.0/drives/b%211/root:/Docs/a.txt"
+        );
+        assert_eq!(seen[2].method, "PATCH");
+        assert_eq!(seen[3].method, "DELETE");
+        assert_eq!(
+            seen[3].url,
+            "https://graph.microsoft.com/v1.0/drives/b%211/root:/Archive/b.txt"
+        );
+        drop(seen);
+
+        assert!(matches!(
+            client.mkdir("recent/x"),
+            Err(RemoteError::ReadOnly)
+        ));
+        assert!(matches!(
+            client.delete("recent/x"),
+            Err(RemoteError::ReadOnly)
+        ));
+        assert!(matches!(
+            client.rename_or_move("recent/x", "b!1", "Docs/x"),
+            Err(RemoteError::ReadOnly)
+        ));
     }
 }

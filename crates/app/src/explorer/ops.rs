@@ -1549,8 +1549,11 @@ impl Explorer {
                     Ok(OpOutcome::Done)
                 }
                 // Copied files not there, a virtual machine's (#678): see `paste_not_there`.
+                // Never run the Windows clipboard copy engine against a remote URL destination.
                 Ok(Some((files, _)))
-                    if !files.cut && files.paths.iter().any(|p| absent(&*env.fs, p)) =>
+                    if !arke_core::remote::is_remote(&dest)
+                        && !files.cut
+                        && files.paths.iter().any(|p| absent(&*env.fs, p)) =>
                 {
                     verb = "op.copy";
                     paste_not_there(&files.paths, &dest, &env, &progress, &mut follow)

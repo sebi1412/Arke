@@ -389,6 +389,18 @@ impl Remotes {
         self.thumbnail_sized(url, ThumbnailSize::Medium)
     }
 
+    /// Copies a file or folder directly on Microsoft Graph servers without downloading it.
+    pub fn copy_graph(&self, from: &RemoteUrl, to: &RemoteUrl) -> RemoteResult<()> {
+        let Some((_, _)) = from.graph_drive_parts() else {
+            return Err(RemoteError::NotFound);
+        };
+        let Some((dest_drive_id, dest_subpath)) = to.graph_drive_parts() else {
+            return Err(RemoteError::NotFound);
+        };
+        let (client, src_subpath) = self.graph(from)?;
+        client.copy_item(&src_subpath, dest_drive_id, dest_subpath)
+    }
+
     /// Searches a Microsoft Graph drive via `/search(q='{query}')`, caching any returned
     /// `webUrl`s and emitting `(full_url_path, entry)` hits.
     pub fn search_graph(
@@ -565,8 +577,12 @@ impl Remotes {
 
     /// Creates a folder.
     pub fn mkdir(&self, url: &RemoteUrl) -> RemoteResult<()> {
-        if url.scheme.is_mtp() || url.is_graph_drive() {
+        if url.scheme.is_mtp() {
             return Err(RemoteError::ReadOnly);
+        }
+        if url.is_graph_drive() {
+            let (client, subpath) = self.graph(url)?;
+            return client.mkdir(&subpath);
         }
         if url.scheme.is_dav() {
             return self.dav(url).mkdir(&url.path);
@@ -580,7 +596,7 @@ impl Remotes {
 
     /// Creates an empty file; fails if the name is taken.
     pub fn create_empty(&self, url: &RemoteUrl) -> RemoteResult<()> {
-        if url.scheme.is_mtp() || url.is_graph_drive() {
+        if url.scheme.is_mtp() {
             return Err(RemoteError::ReadOnly);
         }
         if self.stat(url).is_ok() {
@@ -591,8 +607,28 @@ impl Remotes {
 
     /// Renames or moves on the same server; never replaces an existing item.
     pub fn rename(&self, from: &RemoteUrl, to: &RemoteUrl) -> RemoteResult<()> {
-        if from.scheme.is_mtp() || from.is_graph_drive() {
+        if from.scheme.is_mtp() {
             return Err(RemoteError::ReadOnly);
+        }
+        if from.is_graph_drive() && to.is_graph_drive() {
+            let Some((src_drive_id, _)) = from.graph_drive_parts() else {
+                return Err(RemoteError::NotFound);
+            };
+            let Some((dest_drive_id, dest_subpath)) = to.graph_drive_parts() else {
+                return Err(RemoteError::NotFound);
+            };
+            let src_drive_id = src_drive_id.to_owned();
+            let (client, src_subpath) = self.graph(from)?;
+            client.rename_or_move(&src_subpath, dest_drive_id, dest_subpath)?;
+            let old_key = (src_drive_id, src_subpath);
+            let web_url = self.graph_web_urls.lock().remove(&old_key);
+            if let Some(web_url) = web_url {
+                self.graph_web_urls
+                    .lock()
+                    .insert((dest_drive_id.to_owned(), dest_subpath.to_owned()), web_url);
+            }
+            self.graph_thumbs.lock().remove(&old_key);
+            return Ok(());
         }
         if from.scheme.is_dav() {
             let is_dir = self.stat(from)?.is_dir_like();
@@ -608,8 +644,20 @@ impl Remotes {
     /// Deletes permanently (folders with everything in them). There is no recycle bin on a
     /// server: the caller must have confirmed.
     pub fn delete(&self, url: &RemoteUrl, sink: &dyn TransferSink) -> RemoteResult<()> {
-        if url.scheme.is_mtp() || url.is_graph_drive() {
+        if url.scheme.is_mtp() {
             return Err(RemoteError::ReadOnly);
+        }
+        if url.is_graph_drive() {
+            let Some((drive_id, _)) = url.graph_drive_parts() else {
+                return Err(RemoteError::NotFound);
+            };
+            let drive_id = drive_id.to_owned();
+            let (client, subpath) = self.graph(url)?;
+            client.delete(&subpath)?;
+            let key = (drive_id, subpath);
+            self.graph_web_urls.lock().remove(&key);
+            self.graph_thumbs.lock().remove(&key);
+            return Ok(());
         }
         let entry = self.stat(url)?;
         if url.scheme.is_dav() {
@@ -751,8 +799,27 @@ impl Remotes {
         sink: &dyn TransferSink,
     ) -> RemoteResult<()> {
         let _ = source;
-        if url.scheme.is_mtp() || url.is_graph_drive() {
+        if url.scheme.is_mtp() {
             return Err(RemoteError::ReadOnly);
+        }
+        if url.is_graph_drive() {
+            let Some((drive_id, _)) = url.graph_drive_parts() else {
+                return Err(RemoteError::NotFound);
+            };
+            let drive_id = drive_id.to_owned();
+            let (client, subpath) = self.graph(url)?;
+            let mut last = 0u64;
+            let web_url = client.upload(&subpath, reader, len, &mut |sent| {
+                sink.add_bytes(sent.saturating_sub(last));
+                last = sent;
+                !sink.cancelled()
+            })?;
+            if let Some(web_url) = web_url {
+                self.graph_web_urls
+                    .lock()
+                    .insert((drive_id, subpath), web_url);
+            }
+            return Ok(());
         }
         if url.scheme.is_dav() {
             let mut last = 0u64;

@@ -58,6 +58,16 @@ pub trait Transport: Send + Sync + 'static {
         out: &mut dyn Write,
         progress: Progress<'_>,
     ) -> RemoteResult<u16>;
+
+    /// Like [`Transport::send`], also returning the response's `Location` header when available.
+    fn send_with_location(
+        &self,
+        request: Request<'_>,
+        out: &mut dyn Write,
+        progress: Progress<'_>,
+    ) -> RemoteResult<(u16, Option<String>)> {
+        Ok((self.send(request, out, progress)?, None))
+    }
 }
 
 /// Characters left as they are in a path segment (RFC 3986 unreserved).

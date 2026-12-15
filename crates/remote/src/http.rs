@@ -366,6 +366,16 @@ impl Transport for WinHttp {
         out: &mut dyn Write,
         progress: Progress<'_>,
     ) -> RemoteResult<u16> {
+        self.send_with_location(request, out, progress)
+            .map(|(status, _)| status)
+    }
+
+    fn send_with_location(
+        &self,
+        request: Request<'_>,
+        out: &mut dyn Write,
+        progress: Progress<'_>,
+    ) -> RemoteResult<(u16, Option<String>)> {
         let Request {
             method,
             mut url,
@@ -397,7 +407,7 @@ impl Transport for WinHttp {
                             "{method} answered {status} with Location {location:?}, not followed"
                         );
                     }
-                    return Ok(status);
+                    return Ok((status, location));
                 }
             }
         }
