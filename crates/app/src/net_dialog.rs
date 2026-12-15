@@ -348,6 +348,9 @@ impl NetDialog {
             return Ok(url);
         }
         if self.protocol == Protocol::SharePoint {
+            if let NetDialogKind::RemoteLogin { url, .. } = &self.kind {
+                return RemoteUrl::from_path(url).ok_or_else(|| t!("net.bad_address").into_owned());
+            }
             let drive_id = host.trim_matches('/');
             if drive_id.is_empty() {
                 return Err(t!("net.need_host").into_owned());

@@ -19,7 +19,7 @@ use crate::error::{RemoteError, RemoteResult};
 /// Base URL of the global commercial Microsoft Graph v1.0 endpoint.
 const GRAPH_BASE: &str = "https://graph.microsoft.com/v1.0/drives";
 /// Fields requested when listing or inspecting drive items.
-const SELECT_FIELDS: &str = "id,name,size,lastModifiedDateTime,folder,file";
+const SELECT_FIELDS: &str = "id,name,size,lastModifiedDateTime,folder,file,webUrl";
 /// Defensive cap on `@odata.nextLink` pages so a misbehaving server cannot loop forever.
 const MAX_PAGES: usize = 500;
 
@@ -29,6 +29,16 @@ const SEGMENT: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'.')
     .remove(b'_')
     .remove(b'~');
+
+/// A folder listing paired with any batch-expanded thumbnail URLs and `webUrl`s for files.
+pub struct GraphListing {
+    /// Directory entries.
+    pub entries: Vec<Entry>,
+    /// Thumbnail URLs keyed by drive-relative path (files only).
+    pub thumbs: Vec<(String, ThumbnailUrls)>,
+    /// SharePoint/OneDrive `https://` `webUrl` values keyed by drive-relative path (files only).
+    pub web_urls: Vec<(String, String)>,
+}
 
 /// A folder listing paired with any batch-expanded thumbnail URLs for files.
 pub type ListingWithThumbs = (Vec<Entry>, Vec<(String, ThumbnailUrls)>);
@@ -101,6 +111,8 @@ struct DriveItem {
     folder: Option<serde::de::IgnoredAny>,
     #[serde(rename = "@microsoft.graph.downloadUrl")]
     download_url: Option<String>,
+    #[serde(rename = "webUrl")]
+    web_url: Option<String>,
     #[serde(default)]
     thumbnails: Vec<ThumbnailSet>,
 }
@@ -108,6 +120,16 @@ struct DriveItem {
 impl DriveItem {
     fn is_dir(&self) -> bool {
         self.folder.is_some()
+    }
+
+    fn https_web_url(&self) -> Option<String> {
+        if self.is_dir() {
+            return None;
+        }
+        self.web_url
+            .as_deref()
+            .filter(|u| is_https_url(u))
+            .map(ToOwned::to_owned)
     }
 
     fn thumbnail_urls(&self) -> Option<ThumbnailUrls> {
@@ -150,6 +172,12 @@ struct GraphErrorBody {
 #[derive(Debug, Deserialize)]
 struct GraphErrorDetail {
     message: Option<String>,
+}
+
+/// Only allow `https://` URLs to be opened in the browser.
+fn is_https_url(url: &str) -> bool {
+    url.get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
 }
 
 /// Parses an ISO-8601 timestamp (e.g. `2026-04-01T12:34:56Z`) into a `SystemTime`.
@@ -294,6 +322,16 @@ impl GraphClient {
     /// Returns a [`RemoteError`] if the request fails, authentication is rejected, or the JSON
     /// payload cannot be decoded.
     pub fn list_with_thumbnails(&self, subpath: &str) -> RemoteResult<ListingWithThumbs> {
+        let listing = self.list_with_metadata(subpath)?;
+        Ok((listing.entries, listing.thumbs))
+    }
+
+    /// Lists all items in `subpath`, capturing thumbnail URLs and `https://` `webUrl`s for files.
+    ///
+    /// # Errors
+    /// Returns a [`RemoteError`] if the request fails, authentication is rejected, or the JSON
+    /// payload cannot be decoded.
+    pub fn list_with_metadata(&self, subpath: &str) -> RemoteResult<GraphListing> {
         let clean_subpath = encode_subpath(subpath);
         let prefix = if clean_subpath.is_empty() {
             "/children"
@@ -305,6 +343,7 @@ impl GraphClient {
         let mut next = Some(item_url(&self.drive_id, subpath, &suffix));
         let mut entries = Vec::new();
         let mut thumbs = Vec::new();
+        let mut web_urls = Vec::new();
         let dir_prefix = subpath.trim_matches('/');
         for _ in 0..MAX_PAGES {
             let Some(url) = next.take() else {
@@ -314,19 +353,47 @@ impl GraphClient {
             let page: ChildrenPage = serde_json::from_slice(&body)
                 .map_err(|e| RemoteError::Server(format!("invalid Graph listing response: {e}")))?;
             for item in &page.value {
-                if let Some(urls) = item.thumbnail_urls() {
-                    let key = if dir_prefix.is_empty() {
-                        item.name.clone()
+                let item_key = |name: &str| {
+                    if dir_prefix.is_empty() {
+                        name.to_owned()
                     } else {
-                        format!("{dir_prefix}/{}", item.name)
-                    };
-                    thumbs.push((key, urls));
+                        format!("{dir_prefix}/{name}")
+                    }
+                };
+                if let Some(urls) = item.thumbnail_urls() {
+                    thumbs.push((item_key(&item.name), urls));
+                }
+                if let Some(web_url) = item.https_web_url() {
+                    web_urls.push((item_key(&item.name), web_url));
                 }
                 entries.push(item.to_entry());
             }
             next = page.next_link;
         }
-        Ok((entries, thumbs))
+        Ok(GraphListing {
+            entries,
+            thumbs,
+            web_urls,
+        })
+    }
+
+    /// Returns a file's `https://` `webUrl`, using `cached` when present or fetching item metadata.
+    ///
+    /// # Errors
+    /// Returns a [`RemoteError`] if the fallback Graph request fails.
+    pub fn fetch_web_url(
+        &self,
+        subpath: &str,
+        cached: Option<&str>,
+    ) -> RemoteResult<Option<String>> {
+        if let Some(url) = cached.filter(|u| is_https_url(u)) {
+            return Ok(Some(url.to_owned()));
+        }
+        if encode_subpath(subpath).is_empty() {
+            return Ok(None);
+        }
+        let item = self.fetch_item(subpath)?;
+        Ok(item.https_web_url())
     }
 
     /// Fetches a single thumbnail URL from `/root:/{subpath}:/thumbnails/0/{size}`.
@@ -742,5 +809,40 @@ mod tests {
                 .any(|(k, _)| k.eq_ignore_ascii_case("Authorization"))
         );
         drop(retry_seen);
+    }
+
+    #[test]
+    fn caches_and_validates_https_web_url() {
+        let body = r#"{
+            "value": [
+                {"name": "Folder", "folder": {}, "webUrl": "https://contoso.sharepoint.com/folder"},
+                {"name": "book.xlsx", "size": 10, "file": {}, "webUrl": "https://contoso.sharepoint.com/book.xlsx"},
+                {"name": "bad.txt", "size": 10, "file": {}, "webUrl": "javascript:alert(1)"}
+            ]
+        }"#;
+        let transport = FakeTransport::new(vec![(200, body)]);
+        let client = GraphClient::new("b!1", "tok", Arc::<FakeTransport>::clone(&transport));
+
+        let listing = client.list_with_metadata("Docs").unwrap();
+        assert_eq!(listing.entries.len(), 3);
+        assert_eq!(listing.web_urls.len(), 1);
+        assert_eq!(listing.web_urls[0].0, "Docs/book.xlsx");
+        assert_eq!(
+            listing.web_urls[0].1,
+            "https://contoso.sharepoint.com/book.xlsx"
+        );
+
+        let cached = client
+            .fetch_web_url("Docs/book.xlsx", Some(&listing.web_urls[0].1))
+            .unwrap();
+        assert_eq!(
+            cached.as_deref(),
+            Some("https://contoso.sharepoint.com/book.xlsx")
+        );
+        assert_eq!(
+            transport.seen.lock().len(),
+            1,
+            "cached webUrl avoids extra GET"
+        );
     }
 }

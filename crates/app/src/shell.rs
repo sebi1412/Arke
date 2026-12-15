@@ -1472,6 +1472,12 @@ pub(crate) trait Shell: Send + Sync + 'static {
         Ok(None)
     }
 
+    /// Opens an `https://` URL in the system default browser. Background thread.
+    fn open_url(&self, url: &str) -> Result<(), ShellError> {
+        let _ = url;
+        Ok(())
+    }
+
     /// A video's or audio file's details (frame size, length, bitrate), from the system's
     /// property handlers in a separate process, like [`Shell::video_thumbnail`]. Background
     /// thread. `Ok(None)`: nothing known. `Err`: the process can't start.

@@ -78,6 +78,8 @@ pub struct Remotes {
     tokens: Mutex<HashMap<String, String>>,
     /// Session-only Graph thumbnail URLs keyed by `(drive_id, subpath)` (never saved to disk).
     graph_thumbs: Mutex<HashMap<(String, String), ThumbnailUrls>>,
+    /// Session-only Graph `webUrl`s keyed by `(drive_id, subpath)` (never saved to disk).
+    graph_web_urls: Mutex<HashMap<(String, String), String>>,
     /// SFTP key files, by origin.
     key_files: Mutex<HashMap<String, PathBuf>>,
     /// Origins the user allowed to sign in over plain http (Basic auth, password unencrypted).
@@ -135,6 +137,7 @@ impl Remotes {
             session: Mutex::default(),
             tokens: Mutex::default(),
             graph_thumbs: Mutex::default(),
+            graph_web_urls: Mutex::default(),
             key_files: Mutex::default(),
             insecure: Mutex::default(),
             redirects: Mutex::default(),
@@ -180,6 +183,7 @@ impl Remotes {
     pub fn clear_session_token(&self, url: &RemoteUrl) {
         self.tokens.lock().remove(&url.origin());
         self.graph_thumbs.lock().clear();
+        self.graph_web_urls.lock().clear();
     }
 
     fn graph(&self, url: &RemoteUrl) -> RemoteResult<(GraphClient, String)> {
@@ -385,6 +389,25 @@ impl Remotes {
         self.thumbnail_sized(url, ThumbnailSize::Medium)
     }
 
+    /// Returns a file's `https://` `webUrl` on a Graph drive (cached from listing when available).
+    pub fn web_url(&self, url: &RemoteUrl) -> RemoteResult<Option<String>> {
+        if !url.is_graph_drive() {
+            return Ok(None);
+        }
+        let Some((drive_id, _)) = url.graph_drive_parts() else {
+            return Ok(None);
+        };
+        let drive_id = drive_id.to_owned();
+        let (client, subpath) = self.graph(url)?;
+        let cache_key = (drive_id, subpath.clone());
+        let cached = self.graph_web_urls.lock().get(&cache_key).cloned();
+        let web_url = client.fetch_web_url(&subpath, cached.as_deref())?;
+        if let Some(ref found) = web_url {
+            self.graph_web_urls.lock().insert(cache_key, found.clone());
+        }
+        Ok(web_url)
+    }
+
     /// Fetches a thumbnail at the requested size for phones (`mtp://`) or Graph drives.
     pub fn thumbnail_sized(
         &self,
@@ -443,14 +466,22 @@ impl Remotes {
             };
             let drive_id = drive_id.to_owned();
             let (client, subpath) = self.graph(url)?;
-            let (entries, thumbs) = client.list_with_thumbnails(&subpath)?;
-            if !thumbs.is_empty() {
+            let listing = client.list_with_metadata(&subpath)?;
+            if !listing.thumbs.is_empty() {
                 let mut map = self.graph_thumbs.lock();
-                for (path, urls) in thumbs {
+                for (path, urls) in listing.thumbs {
                     map.insert((drive_id.clone(), path), urls);
                 }
+                drop(map);
             }
-            return Ok(entries);
+            if !listing.web_urls.is_empty() {
+                let mut map = self.graph_web_urls.lock();
+                for (path, web_url) in listing.web_urls {
+                    map.insert((drive_id.clone(), path), web_url);
+                }
+                drop(map);
+            }
+            return Ok(listing.entries);
         }
         if url.scheme.is_dav() {
             return self.dav(url).list(&url.path);

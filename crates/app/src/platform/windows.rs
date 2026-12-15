@@ -1002,6 +1002,27 @@ impl Shell for WinShell {
         places
     }
 
+    fn open_url(&self, url: &str) -> Result<(), ShellError> {
+        debug_assert!(
+            !arke_core::fs::is_ui_thread(),
+            "open_url must not run on the UI thread"
+        );
+        if url
+            .get(..8)
+            .is_none_or(|p| !p.eq_ignore_ascii_case("https://"))
+        {
+            return Err(ShellError::from(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "only https URLs can be opened",
+            )));
+        }
+        std::process::Command::new("rundll32.exe")
+            .args(["url.dll,FileProtocolHandler", url])
+            .spawn()
+            .map(|_| ())
+            .map_err(ShellError::from)
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "one ShellExecuteEx call and what it is handed, step by step, timed"

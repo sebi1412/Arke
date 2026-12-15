@@ -1318,6 +1318,11 @@ impl Shell for RemoteShell {
         match remote(path) {
             // A downloaded copy has no folder to step through.
             Some(url) => {
+                if url.is_graph_drive()
+                    && let Ok(Some(web_url)) = self.remotes.web_url(&url)
+                {
+                    return self.inner.open_url(&web_url);
+                }
                 let local = self.remotes.fetch(&url, OPEN_MAX).map_err(|e| match e {
                     // The user is asked before it goes on there (#381, #1404).
                     RemoteError::Elsewhere(server) => ShellError::Elsewhere(server),
