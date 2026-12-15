@@ -99,6 +99,22 @@ struct ThumbnailSet {
     large: Option<ThumbnailImage>,
 }
 
+/// `parentReference` returned on Graph search hits.
+#[derive(Debug, Deserialize)]
+struct ParentReference {
+    path: Option<String>,
+}
+
+/// One search hit returned by [`GraphClient::search`].
+pub struct GraphSearchHit {
+    /// Drive-relative path (no leading slash), e.g. `Docs/Q1/Report.xlsx`.
+    pub subpath: String,
+    /// Item metadata entry.
+    pub entry: Entry,
+    /// Validated `https://` `webUrl` for files, if Graph returned one.
+    pub web_url: Option<String>,
+}
+
 /// One `driveItem` returned by Microsoft Graph.
 #[derive(Debug, Deserialize)]
 struct DriveItem {
@@ -113,6 +129,8 @@ struct DriveItem {
     download_url: Option<String>,
     #[serde(rename = "webUrl")]
     web_url: Option<String>,
+    #[serde(rename = "parentReference")]
+    parent_reference: Option<ParentReference>,
     #[serde(default)]
     thumbnails: Vec<ThumbnailSet>,
 }
@@ -172,6 +190,47 @@ struct GraphErrorBody {
 #[derive(Debug, Deserialize)]
 struct GraphErrorDetail {
     message: Option<String>,
+}
+
+/// Extracts a drive-relative parent path from Graph's `parentReference.path`
+/// (e.g. `/drives/b!1/root:/Docs/Q1` → `Docs/Q1`, `/drives/b!1/root:` → `""`).
+fn parent_subpath(raw: Option<&str>) -> String {
+    let Some(path) = raw else {
+        return String::new();
+    };
+    let after_root = path
+        .split_once("root:")
+        .map_or("", |(_, rest)| rest)
+        .trim_matches('/');
+    if after_root.is_empty() {
+        return String::new();
+    }
+    percent_encoding::percent_decode_str(after_root)
+        .decode_utf8_lossy()
+        .trim_matches('/')
+        .to_owned()
+}
+
+/// Whether `item_subpath` lies strictly inside `scope` (case-insensitive path segment match).
+/// Empty `scope` matches everything on the drive.
+fn is_inside_subpath(scope: &str, item_subpath: &str) -> bool {
+    let scope = scope.trim_matches('/');
+    if scope.is_empty() {
+        return true;
+    }
+    let item = item_subpath.trim_matches('/');
+    item.len() > scope.len()
+        && item
+            .get(..scope.len())
+            .is_some_and(|p| p.eq_ignore_ascii_case(scope))
+        && item.as_bytes().get(scope.len()) == Some(&b'/')
+}
+
+/// Encodes a search query for OData function syntax `search(q='{escaped}')`.
+/// Single quotes are doubled per OData rules before percent-encoding.
+fn encode_search_query(query: &str) -> String {
+    let escaped = query.trim().replace('\'', "''");
+    utf8_percent_encode(&escaped, SEGMENT).to_string()
 }
 
 /// Only allow `https://` URLs to be opened in the browser.
@@ -375,6 +434,75 @@ impl GraphClient {
             thumbs,
             web_urls,
         })
+    }
+
+    /// Searches inside `subpath` (empty string for drive root) via Graph's
+    /// `/search(q='{query}')` endpoint, streaming hits page-by-page up to `limit` or `cancel`.
+    ///
+    /// # Errors
+    /// Returns a [`RemoteError`] if a Graph request fails or the JSON cannot be decoded.
+    pub fn search(
+        &self,
+        subpath: &str,
+        query: &str,
+        limit: usize,
+        cancel: &std::sync::atomic::AtomicBool,
+        on_hit: &mut dyn FnMut(GraphSearchHit),
+    ) -> RemoteResult<()> {
+        let trimmed = query.trim();
+        if trimmed.chars().count() < 2 || limit == 0 {
+            return Ok(());
+        }
+        let clean_subpath = encode_subpath(subpath);
+        let prefix = if clean_subpath.is_empty() {
+            "/search"
+        } else {
+            ":/search"
+        };
+        let encoded_q = encode_search_query(trimmed);
+        let suffix = format!("{prefix}(q='{encoded_q}')?$select={SELECT_FIELDS},parentReference");
+        let mut next = Some(item_url(&self.drive_id, subpath, &suffix));
+        let mut emitted = 0usize;
+        for _ in 0..MAX_PAGES {
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) || emitted >= limit {
+                break;
+            }
+            let Some(url) = next.take() else {
+                break;
+            };
+            let body = self.get_json(url)?;
+            let page: ChildrenPage = serde_json::from_slice(&body)
+                .map_err(|e| RemoteError::Server(format!("invalid Graph search response: {e}")))?;
+            for item in &page.value {
+                if cancel.load(std::sync::atomic::Ordering::Relaxed) || emitted >= limit {
+                    break;
+                }
+                if item.name.is_empty() {
+                    continue;
+                }
+                let parent = parent_subpath(
+                    item.parent_reference
+                        .as_ref()
+                        .and_then(|p| p.path.as_deref()),
+                );
+                let item_subpath = if parent.is_empty() {
+                    item.name.clone()
+                } else {
+                    format!("{parent}/{}", item.name)
+                };
+                if !is_inside_subpath(subpath, &item_subpath) {
+                    continue;
+                }
+                on_hit(GraphSearchHit {
+                    subpath: item_subpath,
+                    entry: item.to_entry(),
+                    web_url: item.https_web_url(),
+                });
+                emitted += 1;
+            }
+            next = page.next_link;
+        }
+        Ok(())
     }
 
     /// Returns a file's `https://` `webUrl`, using `cached` when present or fetching item metadata.
@@ -844,5 +972,75 @@ mod tests {
             1,
             "cached webUrl avoids extra GET"
         );
+    }
+
+    #[test]
+    fn searches_with_escaped_query_parent_paths_and_limit() {
+        let p1 = r#"{
+            "value": [
+                {
+                    "name": "Report.xlsx",
+                    "size": 12,
+                    "file": {},
+                    "webUrl": "https://contoso.sharepoint.com/Report.xlsx",
+                    "parentReference": {"path": "/drives/b!1/root:/Docs/Q1%202026"}
+                }
+            ],
+            "@odata.nextLink": "https://graph.microsoft.com/v1.0/drives/b!1/root/search?$skiptoken=2"
+        }"#;
+        let p2 = r#"{
+            "value": [
+                {
+                    "name": "Notes.txt",
+                    "size": 5,
+                    "file": {},
+                    "parentReference": {"path": "/drives/b!1/root:/OtherFolder"}
+                },
+                {
+                    "name": "Inside.txt",
+                    "size": 3,
+                    "file": {},
+                    "parentReference": {"path": "/drives/b!1/root:/docs/Sub"}
+                },
+                {
+                    "name": "Extra.txt",
+                    "size": 1,
+                    "file": {},
+                    "parentReference": {"path": "/drives/b!1/root:/Docs"}
+                }
+            ]
+        }"#;
+        let transport = FakeTransport::new(vec![(200, p1), (200, p2)]);
+        let client = GraphClient::new("b!1", "tok", Arc::<FakeTransport>::clone(&transport));
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let mut hits = Vec::new();
+        client
+            .search("Docs", "Bob's report", 2, &cancel, &mut |hit| {
+                hits.push(hit);
+            })
+            .unwrap();
+        assert_eq!(hits.len(), 2, "must stop at limit after filtering scope");
+        assert_eq!(hits[0].subpath, "Docs/Q1 2026/Report.xlsx");
+        assert_eq!(
+            hits[0].web_url.as_deref(),
+            Some("https://contoso.sharepoint.com/Report.xlsx")
+        );
+        assert_eq!(hits[1].subpath, "docs/Sub/Inside.txt");
+
+        let seen = transport.seen.lock();
+        assert!(
+            seen[0].url.contains(":/search(q='Bob%27%27s%20report')?"),
+            "unexpected search url: {}",
+            seen[0].url
+        );
+        drop(seen);
+
+        // Fewer than 2 characters skips calling Graph entirely.
+        let idle = FakeTransport::new(Vec::<(u16, &str)>::new());
+        let idle_client = GraphClient::new("b!1", "tok", Arc::<FakeTransport>::clone(&idle));
+        idle_client
+            .search("", "a", 10, &cancel, &mut |_| {})
+            .unwrap();
+        assert!(idle.seen.lock().is_empty());
     }
 }

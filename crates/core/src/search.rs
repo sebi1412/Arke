@@ -711,7 +711,55 @@ fn push_hit(injector: &Injector<Arc<SearchHit>>, progress: &Progress, hit: Searc
     });
 }
 
-/// Walks the tree; plain searches add every item passing the filters, content searches hand
+/// Maximum results fetched per server-side remote search (e.g. Microsoft Graph).
+const REMOTE_SEARCH_LIMIT: usize = 200;
+
+/// Runs server-side remote search (for example Microsoft Graph) if the backend supports it.
+/// Returns `true` when the backend handled the search and the caller should skip walking.
+fn try_remote_search(
+    fs: &Arc<dyn Fs>,
+    spec: &WalkSpec,
+    injector: &Injector<Arc<SearchHit>>,
+    cancel: &Arc<AtomicBool>,
+    progress: &Progress,
+) -> bool {
+    let remote_query = spec
+        .query
+        .content_needle()
+        .unwrap_or_else(|| spec.query.text.trim());
+    let root_str = spec.root.to_string_lossy();
+    let root_prefix = root_str.trim_end_matches('/');
+    let Some(result) = fs.search_remote(
+        &spec.root,
+        remote_query,
+        REMOTE_SEARCH_LIMIT,
+        cancel,
+        &mut |full_path, entry| {
+            let full = full_path.to_string_lossy();
+            let rel = full.strip_prefix(root_prefix).map_or_else(
+                || entry.name.to_string(),
+                |r| r.trim_start_matches('/').to_owned(),
+            );
+            push_hit(
+                injector,
+                progress,
+                SearchHit {
+                    rel: Arc::from(rel),
+                    entry,
+                    snippet: None,
+                },
+            );
+        },
+    ) else {
+        return false;
+    };
+    if let Err(err) = result {
+        log::warn!("remote search failed for {}: {err}", spec.root.display());
+    }
+    true
+}
+
+/// Walks `spec.root`, feeding every matching item to `injector`. For content searches, queues
 /// those files to reader threads, which add the matches.
 fn walk_tree(
     fs: &Arc<dyn Fs>,
@@ -720,6 +768,9 @@ fn walk_tree(
     cancel: &Arc<AtomicBool>,
     progress: &Progress,
 ) {
+    if try_remote_search(fs, spec, injector, cancel, progress) {
+        return;
+    }
     // Reading file contents on an SFTP or WebDAV server would download every file.
     if spec.query.content_needle().is_some() && crate::remote::is_remote(&spec.root) {
         return;

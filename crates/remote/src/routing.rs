@@ -123,6 +123,25 @@ impl Fs for RoutingFs {
             None => self.local.open_sequential(path),
         }
     }
+
+    fn search_remote(
+        &self,
+        root: &Path,
+        query: &str,
+        limit: usize,
+        cancel: &std::sync::atomic::AtomicBool,
+        on_hit: &mut dyn FnMut(std::path::PathBuf, Entry),
+    ) -> Option<io::Result<()>> {
+        let url = RemoteUrl::from_path(root)?;
+        if !url.is_graph_drive() {
+            return None;
+        }
+        Some(
+            self.remotes
+                .search_graph(&url, query, limit, cancel, on_hit)
+                .map_err(Into::into),
+        )
+    }
 }
 
 #[cfg(test)]

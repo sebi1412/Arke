@@ -389,6 +389,35 @@ impl Remotes {
         self.thumbnail_sized(url, ThumbnailSize::Medium)
     }
 
+    /// Searches a Microsoft Graph drive via `/search(q='{query}')`, caching any returned
+    /// `webUrl`s and emitting `(full_url_path, entry)` hits.
+    pub fn search_graph(
+        &self,
+        url: &RemoteUrl,
+        query: &str,
+        limit: usize,
+        cancel: &std::sync::atomic::AtomicBool,
+        on_hit: &mut dyn FnMut(PathBuf, Entry),
+    ) -> RemoteResult<()> {
+        let Some((drive_id, _)) = url.graph_drive_parts() else {
+            return Err(RemoteError::NotFound);
+        };
+        let drive_id = drive_id.to_owned();
+        let (client, subpath) = self.graph(url)?;
+        let base_path = format!("/v1.0/drives/{drive_id}");
+        client.search(&subpath, query, limit, cancel, &mut |hit| {
+            if let Some(web_url) = hit.web_url {
+                self.graph_web_urls
+                    .lock()
+                    .insert((drive_id.clone(), hit.subpath.clone()), web_url);
+            }
+            let full_path = url
+                .with_path(&format!("{base_path}/{}", hit.subpath))
+                .to_path();
+            on_hit(full_path, hit.entry);
+        })
+    }
+
     /// Returns a file's `https://` `webUrl` on a Graph drive (cached from listing when available).
     pub fn web_url(&self, url: &RemoteUrl) -> RemoteResult<Option<String>> {
         if !url.is_graph_drive() {

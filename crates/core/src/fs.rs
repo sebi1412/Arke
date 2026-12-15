@@ -164,6 +164,21 @@ pub trait Fs: Send + Sync + 'static {
             format!("read_link({})", path.display()),
         ))
     }
+    /// Optional server-side search (for example Microsoft Graph `/search(q=...)`).
+    ///
+    /// Returns `None` when the backend has no native search and callers should walk normally.
+    /// When `Some`, streams `(full_path, entry)` hits to `on_hit`, stopping at `limit` or `cancel`.
+    fn search_remote(
+        &self,
+        root: &Path,
+        query: &str,
+        limit: usize,
+        cancel: &std::sync::atomic::AtomicBool,
+        on_hit: &mut dyn FnMut(PathBuf, Entry),
+    ) -> Option<io::Result<()>> {
+        let _ = (root, query, limit, cancel, on_hit);
+        None
+    }
     /// Lists `dir` for a folder size walk: calls `each` once per entry. Same entries as
     /// [`Fs::read_dir`]; the real file system skips building an [`Entry`] for each file.
     fn scan_sizes(&self, dir: &Path, each: &mut dyn FnMut(SizeItem)) -> io::Result<()> {
