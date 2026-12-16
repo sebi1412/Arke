@@ -24,7 +24,8 @@
 //! - `new_types.rs`: the file types under a folder's "New";
 //! - `open_with.rs`: a file's "Open with" submenu and the apps it lists;
 //! - `archive.rs`: compressing and extracting;
-//! - `side.rs`: the submenus of the sidebar's and Home's own menus.
+//! - `side.rs`: the menus of folders and files outside the file list (the sidebar, Home, the path
+//!   bar), made as the list's are, and the submenus of the window's own menus.
 
 use rust_i18n::t;
 use std::cell::RefCell;
@@ -63,7 +64,7 @@ pub(crate) use archive::Archives;
 pub(crate) use parts::ShellMenuEvent;
 use render::footer_start;
 pub(crate) use render::{access_key_text, access_text, submenu_chevron};
-pub(crate) use side::{SideMenu, SideRow, SideRows};
+pub(crate) use side::{PlaceMenu, SideMenu, SideRow};
 #[cfg(test)]
 use windows_menu::entry_pin;
 pub(crate) use windows_menu::pin_is_submenu;
@@ -289,7 +290,8 @@ pub(crate) enum MenuCommand {
     CopyText,
     /// The preview's text menu: select all of the text.
     SelectAllText,
-    /// Row of a submenu of the sidebar's or Home's own menu, which the window runs (`side.rs`).
+    /// A row of the window's that the file list's menus have no command for, by its place among
+    /// the rows given (`side.rs`); the window runs it.
     Side(usize),
 }
 
@@ -319,8 +321,9 @@ pub(crate) fn app_name(exe: &std::path::Path) -> String {
     )
 }
 
-/// Icons for Arke's own commands (every item has one, like the Windows 11 menu).
-const fn glyph_for(command: MenuCommand) -> Option<Icon> {
+/// Icons for Arke's own commands (every item has one, like the Windows 11 menu), in the menus
+/// outside the file list too.
+pub(crate) const fn glyph_for(command: MenuCommand) -> Option<Icon> {
     use MenuCommand as C;
     Some(match command {
         C::Open => Icon::Open,
@@ -831,9 +834,16 @@ pub(crate) struct ContextMenu {
     /// the Windows menu comes in) is told of a hover that nobody made, and "More options" opened
     /// by itself (#601).
     pointer_moved: bool,
-    /// A submenu of the sidebar's or Home's own menu, whose first level is drawn there
-    /// (`side.rs`).
+    /// A submenu of one of the window's own menus, whose first level is drawn there (`side.rs`).
     side: Option<SideMenu>,
+    /// Arke commands whose rows of Windows' are left out although the menu may not have them
+    /// itself, as for the ones in `entries` (`side.rs`).
+    covers: Vec<MenuCommand>,
+    /// A menu of a place outside the file list (`side.rs`): the window runs its rows and keeps its
+    /// keys, since this pane may be under a page.
+    by_window: bool,
+    /// What had the keyboard when such a menu opened: it goes back there.
+    back: Option<FocusHandle>,
 }
 
 /// A pane's context menu through its life: made on a right press, shown on the release, and
@@ -932,6 +942,9 @@ impl ContextMenu {
             hover_task: None,
             pointer_moved: false,
             side: None,
+            covers: Vec::new(),
+            by_window: false,
+            back: None,
         }
     }
 
@@ -1022,6 +1035,22 @@ impl ContextMenu {
             .get(ix)
             .and_then(entry_pin)
             .map(str::to_owned)
+    }
+
+    /// Test helper: how the top level's rows and icon buttons look beside their text: each one's
+    /// label, icon and the key on its right.
+    #[cfg(test)]
+    pub(crate) fn looks(&self) -> Vec<(String, Option<Icon>, Option<&'static str>)> {
+        let item = |i: &MenuItem| (i.label.to_string(), i.glyph, i.shortcut);
+        self.entries
+            .iter()
+            .flat_map(|e| match e {
+                MenuEntry::Item(i) => vec![item(i)],
+                MenuEntry::Submenu { label, glyph, .. } => vec![(label.to_string(), *glyph, None)],
+                MenuEntry::Actions(items) => items.iter().map(item).collect(),
+                MenuEntry::Separator => Vec::new(),
+            })
+            .collect()
     }
 
     /// Test helper: checked items at the top level.

@@ -47,6 +47,7 @@ use arke_core::{Entry, EntryKind};
 
 use crate::a11y::A11yExt as _;
 use crate::assets::Icon;
+use crate::explorer::restore_undo::Restoring;
 use crate::explorer::{
     ConfirmButton, ConfirmKeys, Cues, DragPreview, DraggedFiles, Explorer, MenuConfirm,
     MenuDismiss, MenuDown, MenuEnd, MenuHome, MenuLeft, MenuRight, MenuUp, RecycledDrag,
@@ -507,6 +508,8 @@ impl RecycleBin {
         });
         let changed = cx.observe_global::<BinChanged>(|this: &mut Self, cx| {
             if !this.only_asks {
+                // What it said last ("Restored 1 item") may be undone now.
+                this.notice = None;
                 this.refresh(cx);
             }
         });
@@ -1488,15 +1491,20 @@ impl RecycleBin {
         cx.notify();
         let (tx, rx) = flume::bounded(1);
         spawn_thread("recycle-op", move || {
+            let restoring =
+                (job == Job::Restore).then(|| Restoring::of(&items, to.as_deref(), &*shell));
             let result = match (job, &to) {
                 (Job::Restore, Some(dest)) => shell.recycle_restore_to(&items, dest, owner),
                 (Job::Restore, None) => shell.recycle_restore(&items, owner),
                 (Job::Purge, _) => shell.recycle_purge(&items, &progress),
             };
-            let _ = tx.send(result);
+            let _ = tx.send((result, restoring.map(Restoring::over)));
         });
         cx.spawn(async move |this, cx| {
-            let result = rx.recv_async().await;
+            let (result, restored) = match rx.recv_async().await {
+                Ok((result, restored)) => (Ok(result), restored),
+                Err(gone) => (Err(gone), None),
+            };
             // Cancelled after some items failed or with one half deleted: both are said.
             let stopped = matches!(result, Ok(Err(ShellError::Stopped { .. })));
             // Some items deleted and some not: both counts are said (#899).
@@ -1522,6 +1530,9 @@ impl RecycleBin {
                 cx.set_global(Running(None));
                 if let Some(id) = center_job {
                     OpCenter::finish(cx, id, PURGE_VERB, &result);
+                }
+                if let Some(restored) = restored {
+                    restored.record(cx);
                 }
             });
             let _ = this.update(cx, |this, cx| {
@@ -1789,6 +1800,11 @@ impl RecycleBin {
         if take && self.focus.is_focused(window) {
             window.focus(&self.failure_keys.close, cx);
         }
+    }
+
+    /// Whether the page may have notices of its own up ([`Self::render_toasts`]).
+    pub(crate) fn has_toasts(&self, cx: &App) -> bool {
+        Self::progress(cx).is_some() || self.admin.is_some() || self.failure.is_some()
     }
 
     /// Bottom right, like the file list's: the running permanent delete (progress, Cancel) and

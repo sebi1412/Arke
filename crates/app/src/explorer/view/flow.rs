@@ -52,7 +52,7 @@ impl Explorer {
         let first = shown.start * flow.rows;
         let end = (shown.end * flow.rows).min(len);
         let tips = self.flow_tips(&entries, first..end, flow, window);
-        let mut rows = self.render_rows(first..end, focused, &tips, cx).into_iter();
+        let mut rows = self.render_rows(first..end, focused, tips, cx).into_iter();
         let columns: Vec<AnyElement> = shown
             .clone()
             .map(|col| {

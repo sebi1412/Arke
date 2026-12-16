@@ -56,6 +56,8 @@ pub(crate) struct PreviewProps {
     pub(crate) search_mode: bool,
     /// What a folder's contents leave out and how they are ordered: the list's own.
     pub(crate) show_hidden: bool,
+    /// The version of the hiding rules the list was made by (dot names, protected files).
+    pub(crate) hidden_rules: u32,
     pub(crate) sort: arke_core::SortSpec,
     /// The cursor's place in the list and the list's length, for Quick Look's bottom bar.
     pub(crate) position: (Option<usize>, usize),
@@ -186,7 +188,18 @@ impl PreviewPane {
             self.look_first.get_mut().take();
         }
         if self.props != props {
+            let hides = |p: &PreviewProps| (p.show_hidden, p.hidden_rules);
+            let hiding_changed = hides(&self.props) != hides(&props);
             self.props = props;
+            // A folder's contents are listed again, as the list itself is.
+            let folder = self
+                .preview
+                .as_ref()
+                .filter(|p| hiding_changed && p.entry.is_dir_like())
+                .map(|p| (p.path.clone(), p.entry.clone()));
+            if let Some((path, entry)) = folder {
+                self.start_preview(path, entry, self.pdf_target(), cx);
+            }
             cx.notify();
         }
     }
@@ -390,18 +403,21 @@ pub(super) fn pane_frame_min_h() -> gpui::Pixels {
     crate::theme::scaled_px(96.)
 }
 /// The tallest frame the layout gives: `screen_h` with the details folded away (the frame takes
-/// the column), else the height the user dragged the boundary to, else the `auto` one.
+/// the column), else the height the user dragged the boundary to, else the `auto` one. Never less
+/// than the least height: a window tool can roll the window up to its title bar, and a part of
+/// that is less (#1625).
 pub(super) fn frame_cap_h(
     auto: gpui::Pixels,
     screen_h: gpui::Pixels,
     info_hidden: bool,
     dragged: Option<gpui::Pixels>,
 ) -> gpui::Pixels {
-    if info_hidden {
+    let cap = if info_hidden {
         screen_h
     } else {
         dragged.unwrap_or(auto)
-    }
+    };
+    cap.max(pane_frame_min_h())
 }
 /// The frame height for a picture of `content` pixels (`None`: not a picture): `frame_h`, or less
 /// when the picture fitted to `frame_w` is shorter, but never below the smallest frame.
@@ -1113,7 +1129,7 @@ impl PreviewPane {
                     .items_center()
                     .gap(theme::s_8())
                     .rounded(theme::r_8())
-                    .when(entry.is_hidden(), |d| d.text_color(theme::text_subtle()))
+                    .when(entry.dimmed(), |d| d.text_color(theme::text_subtle()))
                     .child(entry_icon(entry, theme::icon() * scale))
                     .child(
                         div()
@@ -1499,16 +1515,13 @@ impl PreviewPane {
         } else {
             self.dragged_frame_h()
         };
+        let cap = frame_cap_h(auto_h, self.props.screen.0.height, info_hidden, dragged);
         // A picture with a known shape doesn't get a frame taller than it is at this width, so
-        // the boundary handle sits right under it.
+        // the boundary handle sits right under it. Like `cap`, never less than the least height.
         let frame_h = if info_hidden {
-            self.props.screen.0.height
+            cap
         } else {
-            hugged_frame_h(
-                dragged.unwrap_or(auto_h),
-                frame_w,
-                Self::content_size(&preview.body),
-            )
+            hugged_frame_h(cap, frame_w, Self::content_size(&preview.body))
         };
         // The frame takes up to `frame_h` and gives height back in a short window, so the name and
         // details below it stay on screen. PDF pages fit the height it got (measured at the last

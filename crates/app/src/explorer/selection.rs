@@ -651,13 +651,18 @@ impl Explorer {
         }
     }
 
-    /// Ctrl+Enter: opens the folder under the cursor in a new tab.
+    /// Ctrl+Enter: opens the folder under the cursor in a new tab, or, with several folders
+    /// selected, each of them in one of its own, as many as "Open file location in new tab" opens
+    /// ([`MAX_LOCATION_TABS`](super::search_select::MAX_LOCATION_TABS)).
     pub(super) fn open_in_new_tab(
         &mut self,
         _: &OpenInNewTab,
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if Self::open_folders_in_tabs(&self.menu_targets(), cx) {
+            return;
+        }
         if let Some(ix) = self.current_cursor()
             && let Some((path, true)) = self.path_at(ix)
         {
@@ -666,6 +671,25 @@ impl Explorer {
                 activate: true,
             });
         }
+    }
+
+    /// Opens the folders among `targets`, each in a tab of its own with the first in front. Does
+    /// nothing and says false when there aren't several.
+    pub(super) fn open_folders_in_tabs(
+        targets: &[(PathBuf, bool)],
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let folders: Vec<(PathBuf, Vec<Arc<str>>)> = targets
+            .iter()
+            .filter(|(_, is_dir)| *is_dir)
+            .map(|(path, _)| (path.clone(), Vec::new()))
+            .take(super::search_select::MAX_LOCATION_TABS)
+            .collect();
+        let several = folders.len() > 1;
+        if several {
+            cx.emit(ExplorerEvent::OpenLocations { folders });
+        }
+        several
     }
 
     /// "Open in split pane": the folder under the cursor opens beside this one.
@@ -695,6 +719,14 @@ impl Explorer {
             && let Some(path) = self.current_path()
         {
             targets.push((path.to_path_buf(), true));
+        }
+        // The menu has no Properties on a server: the window would walk its folders and read its
+        // pictures, which means downloading them.
+        if targets
+            .iter()
+            .any(|(path, _)| arke_core::remote::is_remote(path))
+        {
+            return;
         }
         self.open_properties(targets, cx);
     }
@@ -752,6 +784,16 @@ impl Explorer {
     /// Windows opens with Arke itself isn't handed over: that would only start Arke with it again,
     /// over and over (#913); the tab says so instead.
     pub(super) fn open_file(&self, path: PathBuf, cx: &mut App) {
+        self.open_file_sorted(path, Some(self.sort), cx);
+    }
+
+    /// [`Self::open_file`] for a file that isn't in the folder shown, which has no view order to
+    /// step in: a recent file on Home, a favorite file in the sidebar (#348).
+    pub(crate) fn open_file_elsewhere(&self, path: PathBuf, cx: &mut App) {
+        self.open_file_sorted(path, None, cx);
+    }
+
+    fn open_file_sorted(&self, path: PathBuf, sort: Option<arke_core::SortSpec>, cx: &mut App) {
         // Opened files rank first among same-name results in "This PC" search.
         crate::search_history::SearchHistory::record(&path, false, cx);
         let shell = Arc::clone(&self.services.shell);
@@ -759,7 +801,6 @@ impl Explorer {
         let shortcut = path
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("lnk"));
-        let sort = self.sort;
         spawn_thread("shell-open", move || {
             if shortcut && let Some((target, true)) = shell.shortcut_target(&path) {
                 let _ = tx.send(AppEvent::OpenFolder(target));
@@ -779,8 +820,25 @@ impl Explorer {
                 let _ = tx.send(AppEvent::OpenFailed { path, error });
                 return;
             }
-            if let Err(error) = shell.open(&path, Some(sort)) {
+            if let Err(error) = shell.open(&path, sort) {
                 let _ = tx.send(AppEvent::OpenFailed { path, error });
+            }
+        });
+    }
+
+    /// Runs `task`, which asks the system for something on behalf of the sidebar or Home, on the
+    /// thread `name`; what it says went wrong shows on this pane's error toast, as for the same
+    /// thing asked in the list.
+    pub(crate) fn ask_shell(
+        &self,
+        name: &str,
+        task: impl FnOnce(&dyn crate::shell::Shell) -> Result<(), String> + Send + 'static,
+    ) {
+        let shell = Arc::clone(&self.services.shell);
+        let tx = self.events_tx.clone();
+        spawn_thread(name, move || {
+            if let Err(error) = task(&*shell) {
+                let _ = tx.send(AppEvent::Notice(Err(error)));
             }
         });
     }
@@ -1215,15 +1273,16 @@ impl Explorer {
         }
         // Taken here, the key is stopped, so Windows doesn't also make it a character for the
         // list's input method handler (`list_ime.rs`): a letter counts once.
-        if self.type_ahead(text, cx) {
+        if self.type_ahead(text, event.is_held, cx) {
             cx.stop_propagation();
         }
     }
 
-    /// Type-to-select with `text`, typed or committed by an input method (`list_ime.rs`). False
-    /// when the list takes no type-ahead now: Space outside a name being typed, searching or
-    /// filtering (the keys go to the search box), nothing listed.
-    pub(super) fn type_ahead(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
+    /// Type-to-select with `text`, typed or committed by an input method (`list_ime.rs`). When no
+    /// name matches, the system's default sound says so, as in File Explorer (#1693); not for the
+    /// repeats of a key `held` down. False when the list takes no type-ahead now: Space outside a
+    /// name being typed, searching or filtering (the keys go to the search box), nothing listed.
+    pub(super) fn type_ahead(&mut self, text: &str, held: bool, cx: &mut Context<Self>) -> bool {
         // Space starts no type-ahead: it is the Quick Look command's key (`space_preview_action`),
         // and with that key cleared it does nothing. Inside a name being typed it is a letter.
         if text == " " && !self.typeahead.is_typing(Instant::now()) {
@@ -1241,6 +1300,8 @@ impl Explorer {
             .input(text, Instant::now(), &list, self.cursor);
         if let Some(ix) = found {
             self.select_index(ix, cx);
+        } else if !held {
+            self.services.shell.beep();
         }
         true
     }

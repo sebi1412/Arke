@@ -721,6 +721,59 @@ fn a_window_opened_before_the_settings_goes_where_the_last_one_was(cx: &mut Test
     assert_eq!(goes(cx, in_time, true, home), (None, None));
 }
 
+/// #1185: each window opened after the first is a step to the lower right of the one in use, in the
+/// remembered size, not in the middle of the main screen.
+#[gpui::test]
+fn each_later_window_opens_a_step_beside_the_one_in_use(cx: &mut TestAppContext) {
+    let fs = fake_fs();
+    no_window_yet(cx);
+    settings(cx, |s| {
+        s.window = Some(WindowPlace {
+            x: 40.,
+            y: 50.,
+            width: 900.,
+            height: 700.,
+            maximized: false,
+            other: serde_json::Map::new(),
+        });
+    });
+    let services = services(&fs);
+    let mut places = Vec::new();
+    for _ in 0..3 {
+        let before = workspaces(cx);
+        assert!(cx.update(|cx| crate::app_windows::open_explorer(
+            cx,
+            &services,
+            Some(p(r"C:\a")),
+            None,
+            Instant::now()
+        )));
+        settle(cx);
+        let opened = workspaces(cx)
+            .into_iter()
+            .find(|w| !before.contains(w))
+            .unwrap();
+        let bounds = opened
+            .update(cx, |_, window, _| window.bounds())
+            .unwrap()
+            .map(f32::from);
+        places.push((
+            bounds.origin.x,
+            bounds.origin.y,
+            bounds.size.width,
+            bounds.size.height,
+        ));
+    }
+    assert_eq!(
+        places,
+        [
+            (40., 50., 900., 700.),
+            (72., 82., 900., 700.),
+            (104., 114., 900., 700.)
+        ]
+    );
+}
+
 /// "Show in folder" or "Open folder with Arke" while Arke isn't running: the first window opens
 /// on a folder, and the last session comes back all the same, the folder a tab of the window used
 /// last. It used to open alone and save itself over the session.

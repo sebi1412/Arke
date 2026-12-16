@@ -18,7 +18,9 @@ fn pane_min() -> gpui::Pixels {
 }
 
 impl Workspace {
-    /// Splits a tab into two panes, opening `path` on the right as the active side.
+    /// Splits a tab into two panes, opening `path` on the right as the active side. In a pinned
+    /// tab that side isn't pinned: it opens on the tab's own folder, so kept there it could never
+    /// show another one (#1366).
     pub(crate) fn split(
         &mut self,
         tab_ix: usize,
@@ -29,10 +31,12 @@ impl Workspace {
         if self.tabs.get(tab_ix).is_none_or(Tab::is_split) {
             return;
         }
-        let pane = self.make_pane(path, None, Instant::now(), window, cx);
+        let mut pane = self.make_pane(path, None, Instant::now(), window, cx);
         self.split_cue.0 = Some(pane.view.entity_id());
         self.split_cue.1.fire();
         let tab = &mut self.tabs[tab_ix];
+        tab.hold_all();
+        pane.free = tab.pinned;
         tab.panes.push(pane);
         tab.active_pane = 1;
         tab.ratio = 0.5;
@@ -85,6 +89,7 @@ impl Workspace {
             tab.name = moved.name;
         }
         tab.panes.extend(moved.panes);
+        tab.hold_all();
         tab.active_pane = 1;
         tab.ratio = 0.5;
         if carries_pin {
@@ -140,6 +145,7 @@ impl Workspace {
                     None
                 },
                 synced: split && tab.synced && !tab.pinned,
+                syncable: split && !tab.pinned,
                 comparing: split && tab.compare.is_some(),
                 pair_toggles: split && i == last,
                 share: match (split, i) {

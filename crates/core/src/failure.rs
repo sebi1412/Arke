@@ -51,6 +51,7 @@ pub enum FailReason {
     /// A Recycle Bin item still refused after waiting a moment (access denied): the shell, the
     /// indexer or an antivirus scan usually holds a file for a while right after it was recycled,
     /// so this reads "try again in a moment" rather than "no permission" ([`in_recycle_bin`]).
+    /// Also a folder to rename that Arke itself is still copying into.
     StillBusy,
     /// Anything else; the system message explains it.
     Other,

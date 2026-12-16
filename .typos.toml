@@ -10,6 +10,8 @@ extend-ignore-re = ["(?m)^  (ja|de|es|pt-BR|ru|fr|ko|th): .*$"]
 # Windows shell API: FOF_* flags of SHFILEOPSTRUCT, and the `fo` variable holding one
 FOF = "FOF"
 fo = "fo"
+# Notification area API: the NIN_* balloon notices Shell_NotifyIcon sends
+NIN = "NIN"
 # FORMATETC::ptd (target device pointer)
 ptd = "ptd"
 # SDDL alias for BUILTIN\Administrators

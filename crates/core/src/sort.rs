@@ -752,6 +752,8 @@ fn type_id(e: &Entry) -> &str {
     match e.kind {
         EntryKind::Dir => "<dir>",
         EntryKind::Link { is_dir: true } => "<link>",
+        // Go's text files have a type text of their own, apart from other `.mod` files.
+        _ if crate::filetype::is_go_module_file(&e.name) => e.name.as_ref(),
         _ => e.extension(),
     }
 }

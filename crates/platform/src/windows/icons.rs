@@ -18,10 +18,12 @@ use windows::Win32::Storage::FileSystem::GetDriveTypeW;
 use windows::Win32::UI::Shell::{
     IShellItemImageFactory, SHCreateItemFromParsingName, SHDefExtractIconW, SIIGBF,
     SIIGBF_ICONONLY, SIIGBF_INCACHEONLY, SIIGBF_RESIZETOFIT, SIIGBF_THUMBNAILONLY,
+    WTS_E_EXTRACTIONPENDING,
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetIconInfo, HICON, ICONINFO};
 use windows::core::{Owned, PCWSTR};
 
+use crate::types::CloudThumb;
 use crate::windows::fileops::Com;
 use arke_core::wide;
 
@@ -253,18 +255,50 @@ pub fn video_thumbnail(path: &Path, size: u32) -> Option<Thumbnail> {
 /// [`video_thumbnail`], with the reason when there is none: the step that failed and the error
 /// Windows gave (such as "no handler is registered for the type"), for the log.
 pub fn video_thumbnail_why(path: &Path, size: u32) -> Result<Thumbnail, String> {
-    thumbnail_why(path, size, false)
+    let mut error = None;
+    thumbnail_of(path, size, false, &mut error)?.ok_or_else(|| {
+        error.map_or_else(
+            || "the thumbnail's bitmap could not be read".to_owned(),
+            |e| no_picture(&e),
+        )
+    })
 }
 
-/// The thumbnail of `path` that Windows' thumbnail cache already holds (File Explorer showed the
-/// file before), fitted within `size`; no thumbnail provider is run, so nothing is read from the
-/// file and an online-only cloud file isn't downloaded (#1317).
-pub fn cached_thumbnail_why(path: &Path, size: u32) -> Result<Thumbnail, String> {
-    thumbnail_why(path, size, true)
+/// The thumbnail of `path`, an online-only cloud file, fitted within `size`, without downloading it
+/// (#1317). With `cached_only` the one Windows' thumbnail cache already holds (File Explorer showed
+/// the file before): no thumbnail provider is run, so nothing is read from the file. Otherwise the
+/// sync client's provider is asked too, which gets one from its server and says so meanwhile
+/// (`WTS_E_EXTRACTIONPENDING`).
+pub fn cloud_thumbnail(path: &Path, size: u32, cached_only: bool) -> CloudThumb {
+    let mut error = None;
+    match thumbnail_of(path, size, cached_only, &mut error) {
+        Ok(picture) => CloudThumb {
+            pending: error
+                .as_ref()
+                .is_some_and(|e| e.code() == WTS_E_EXTRACTIONPENDING),
+            why: error.map(|e| no_picture(&e)),
+            picture,
+        },
+        Err(why) => CloudThumb {
+            why: Some(why),
+            ..CloudThumb::default()
+        },
+    }
 }
 
-/// [`video_thumbnail_why`], or with `cached_only` only what the thumbnail cache holds.
-fn thumbnail_why(path: &Path, size: u32, cached_only: bool) -> Result<Thumbnail, String> {
+fn no_picture(error: &windows::core::Error) -> String {
+    format!("the thumbnail provider gave no picture: {error}")
+}
+
+/// The thumbnail of `path`, or with `cached_only` only what the thumbnail cache holds, with the error of the last attempt in `last_error`: also beside a
+/// picture, when that is a cached one smaller than asked for and no larger one could be had. `Err`:
+/// Windows couldn't be asked.
+fn thumbnail_of(
+    path: &Path,
+    size: u32,
+    cached_only: bool,
+    last_error: &mut Option<windows::core::Error>,
+) -> Result<Option<Thumbnail>, String> {
     let _com = Com::init().map_err(|e| format!("COM could not start: {e}"))?;
     let w = wide(path.as_os_str());
     // SAFETY: COM is initialized on this thread; w is NUL-terminated and outlives the call.
@@ -272,39 +306,59 @@ fn thumbnail_why(path: &Path, size: u32, cached_only: bool) -> Result<Thumbnail,
         unsafe { SHCreateItemFromParsingName(PCWSTR(w.as_ptr()), None) }
             .map_err(|e| format!("Windows could not open the file as a shell item: {e}"))?;
     let edge = i32::try_from(size).map_err(|e| format!("size {size} is out of range: {e}"))?;
-    // The error of the last attempt; the cache-only one failing first is expected.
-    let mut last_error = None;
+    // The cache-only attempt failing first is expected.
     let mut request = |flags: SIIGBF| {
         // SAFETY: factory is a valid interface; THUMBNAILONLY returns no icon in place of a
         // picture, and INCACHEONLY never runs a thumbnail provider.
         let bitmap = match unsafe { factory.GetImage(SIZE { cx: edge, cy: edge }, flags) } {
             Ok(bitmap) => bitmap,
             Err(e) => {
-                last_error = Some(format!("the thumbnail provider gave no picture: {e}"));
+                *last_error = Some(e);
                 return None;
             }
         };
-        last_error = None;
+        *last_error = None;
         // SAFETY: GetImage hands us ownership of the HBITMAP; deleted on drop, after it is read.
         let bitmap = unsafe { Owned::new(bitmap) };
         bitmap_pixels(*bitmap)
     };
-    let picture = if cached_only {
+    Ok(if cached_only {
         request(SIIGBF_THUMBNAILONLY | SIIGBF_RESIZETOFIT | SIIGBF_INCACHEONLY)
     } else {
-        cache_first(request)
-    };
-    picture.ok_or_else(|| {
-        last_error.unwrap_or_else(|| "the thumbnail's bitmap could not be read".to_owned())
+        cache_first(cached_side_wanted(path, size), request)
     })
 }
 
 /// Asks `request` for a thumbnail already in Windows' thumbnail cache first (instant), and only
 /// on a miss for one Windows has to generate (seconds for a cold 8K video). The cached picture
 /// may be another size than the one asked for; callers fit it.
-fn cache_first(mut request: impl FnMut(SIIGBF) -> Option<Thumbnail>) -> Option<Thumbnail> {
+///
+/// With a cached picture whose long side is under `min_side`, Windows is asked to make a larger one
+/// (see [`cached_side_wanted`]); the cached one is taken if it can't. 0 takes whatever is cached.
+fn cache_first(
+    min_side: u32,
+    mut request: impl FnMut(SIIGBF) -> Option<Thumbnail>,
+) -> Option<Thumbnail> {
     let generate = SIIGBF_THUMBNAILONLY | SIIGBF_RESIZETOFIT;
-    request(generate | SIIGBF_INCACHEONLY).or_else(|| request(generate))
+    let cached = request(generate | SIIGBF_INCACHEONLY);
+    if let Some(cached) = &cached
+        && cached.width.max(cached.height) >= min_side
+    {
+        return Some(cached.clone());
+    }
+    request(generate).or(cached)
+}
+
+/// The smallest cached picture taken for `path` asked at `size`: three quarters of it. Windows gives
+/// the one it has at any size asked for, so a file first seen at small icons stayed at 96 px, drawn
+/// blurry at large ones (#1377) and small in a preview (#1392). Any for a video, whose frame can
+/// take seconds to make.
+fn cached_side_wanted(path: &Path, size: u32) -> u32 {
+    let video = path.extension().is_some_and(|ext| {
+        let ext = ext.to_string_lossy().to_lowercase();
+        arke_core::filetype::kind_for_extension(&ext) == arke_core::filetype::FileKind::Video
+    });
+    if video { 0 } else { size / 4 * 3 }
 }
 
 /// Reads an HBITMAP as straight-alpha RGBA.
@@ -579,7 +633,7 @@ mod tests {
     #[test]
     fn a_cached_thumbnail_is_used_without_generating() {
         let mut asked = Vec::new();
-        let got = cache_first(|flags| {
+        let got = cache_first(0, |flags| {
             asked.push(flags);
             Some(picture())
         });
@@ -588,10 +642,56 @@ mod tests {
         assert_eq!(asked[0] & SIIGBF_INCACHEONLY, SIIGBF_INCACHEONLY);
     }
 
+    /// A preview asking for a large picture isn't given the small one a list cached (#1392),
+    /// while a list's own size takes what is cached.
+    #[test]
+    fn a_cached_picture_too_small_for_a_preview_is_made_again() {
+        let sized = |side: u32| Thumbnail {
+            width: side,
+            height: side * 3 / 4,
+            rgba: Vec::new(),
+        };
+        let cached = |flags: SIIGBF| flags.0 & SIIGBF_INCACHEONLY.0 != 0;
+        let photo = Path::new(r"C:\a\IMG_1.HEIC");
+        let wanted = cached_side_wanted(photo, 1600);
+        let mut asked = 0;
+        let got = cache_first(wanted, |flags| {
+            asked += 1;
+            Some(sized(if cached(flags) { 256 } else { 1600 }))
+        });
+        assert_eq!(got.map(|t| t.width), Some(1600));
+        assert_eq!(asked, 2, "the cache, then the provider");
+        let big = cache_first(wanted, |_| Some(sized(1280)));
+        assert_eq!(big.map(|t| t.width), Some(1280), "a large cached one stays");
+        let only = cache_first(wanted, |flags| cached(flags).then(|| sized(256)));
+        assert_eq!(only.map(|t| t.width), Some(256), "better than none");
+
+        // A list's, enlarged after small icons had Windows cache a small one (#1377).
+        let drawing = Path::new(r"C:\a\logo.eps");
+        let wanted = cached_side_wanted(drawing, 512);
+        let larger = cache_first(wanted, |flags| {
+            Some(sized(if cached(flags) { 96 } else { 512 }))
+        });
+        assert_eq!(larger.map(|t| t.width), Some(512));
+        assert_eq!(
+            cache_first(cached_side_wanted(drawing, 96), |flags| {
+                assert!(cached(flags), "what is cached is large enough");
+                Some(sized(96))
+            })
+            .map(|t| t.width),
+            Some(96)
+        );
+        assert_eq!(
+            cached_side_wanted(Path::new(r"C:\a\clip.mp4"), 1600),
+            0,
+            "a video's frame is slow to make"
+        );
+    }
+
     #[test]
     fn a_cache_miss_falls_back_to_generating() {
         let mut asked = Vec::new();
-        let got = cache_first(|flags| {
+        let got = cache_first(0, |flags| {
             asked.push(flags);
             (flags.0 & SIIGBF_INCACHEONLY.0 == 0).then(picture)
         });
@@ -606,7 +706,7 @@ mod tests {
     fn no_thumbnail_anywhere_gives_none() {
         let mut calls = 0;
         assert!(
-            cache_first(|_| {
+            cache_first(0, |_| {
                 calls += 1;
                 None
             })

@@ -62,6 +62,30 @@ fn an_rsa_key_signs_in_to_openssh() {
     assert!(!hub.list(&url).unwrap().is_empty());
 }
 
+/// #1628: with the password left empty the SSH agent's keys are tried, and when the server takes
+/// none the failure says so, instead of the bare "sign in" that reads as if an empty password
+/// weren't allowed. The button stays the sign-in one.
+#[test]
+fn an_empty_password_says_when_no_agent_key_was_taken() {
+    let (root, _root) = temp_dir("agent-root");
+    let (cache, _cache) = temp_dir("agent-cache");
+    let port = serve(root, 7);
+    let hub = remotes(&cache);
+    let url = RemoteUrl::from_path(Path::new(&format!("sftp://{USER}@127.0.0.1:{port}/"))).unwrap();
+    match hub.list(&url) {
+        Err(RemoteError::HostKeyUnknown(key)) => hub.trust(&key).unwrap(),
+        other => panic!("expected an unknown host key, got {other:?}"),
+    }
+    let bare = RemoteError::NeedsLogin.to_string();
+    for err in [
+        hub.list(&url).unwrap_err(),
+        hub.sign_in(&url, None, false).unwrap_err(),
+    ] {
+        assert_ne!(err.to_string(), bare, "{err:?}");
+        assert_eq!(err.fail_kind(), arke_core::net::FailKind::NeedsLogin);
+    }
+}
+
 #[test]
 fn browses_and_changes_a_real_sftp_server() {
     let (root, _root) = temp_dir("root");
@@ -83,7 +107,10 @@ fn browses_and_changes_a_real_sftp_server() {
     hub.trust(&key).unwrap();
 
     // No password yet (and no agent key the test server accepts).
-    assert!(matches!(hub.list(&url), Err(RemoteError::NeedsLogin)));
+    assert!(matches!(
+        hub.list(&url),
+        Err(RemoteError::NoAgentKey | RemoteError::AgentRefused)
+    ));
     assert!(matches!(
         hub.sign_in(&url, Some("wrong".into()), false),
         Err(RemoteError::LoginFailed)

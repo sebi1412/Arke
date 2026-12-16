@@ -14,16 +14,16 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::UI::Shell::{
     FILEOPERATION_FLAGS, FOF_ALLOWUNDO, FOF_NO_UI, FOF_NOCONFIRMATION, FOF_NOCONFIRMMKDIR,
-    FOF_RENAMEONCOLLISION, FOF_WANTNUKEWARNING, FOFX_RECYCLEONDELETE, FOFX_REQUIREELEVATION,
-    FileOperation, IFileOperation, IFileOperationProgressSink, IShellItem,
+    FOF_NOERRORUI, FOF_RENAMEONCOLLISION, FOF_SILENT, FOF_WANTNUKEWARNING, FOFX_RECYCLEONDELETE,
+    FOFX_REQUIREELEVATION, FileOperation, IFileOperation, IFileOperationProgressSink, IShellItem,
     SHCreateItemFromParsingName,
 };
 use windows::core::{Interface as _, PCWSTR};
 
 use super::recorder::{CancelWindow, Done, Recorder};
 use super::{
-    COPYENGINE_E_USER_CANCELLED, Com, Guard, HIDE_PROGRESS, TopItems, explain, failures, message,
-    shell_item,
+    COPYENGINE_E_USER_CANCELLED, Com, Guard, HIDE_PROGRESS, TopItems, WINDOWS_ASKS, explain,
+    failures, message, shell_item,
 };
 use crate::error::PlatformError;
 use crate::types::WindowRef;
@@ -616,13 +616,10 @@ pub(super) fn run(
         }
         FileOp::Delete { paths, recycle } => {
             if *recycle {
-                flags |= FOF_ALLOWUNDO | FOFX_RECYCLEONDELETE;
-                if elevate {
-                    // With no window of the engine's own (FOF_NO_UI), an item that can't go to
-                    // the Recycle Bin after all would be deleted for good without a word; this
-                    // makes the engine warn first instead (#586).
-                    flags |= FOF_WANTNUKEWARNING;
-                }
+                // Arke hands over only what fits its drive's bin (`Limits::take`). Where it can't
+                // tell, Windows asks before deleting anything for good, as in File Explorer
+                // (`WINDOWS_ASKS`), instead of doing it without a word (#586, #1132).
+                flags |= FOF_ALLOWUNDO | FOFX_RECYCLEONDELETE | FOF_WANTNUKEWARNING;
             } else {
                 // Arke has already confirmed the permanent delete.
                 flags |= FOF_NOCONFIRMATION;
@@ -905,7 +902,7 @@ pub(super) unsafe fn cancel_anytime(fo: &IFileOperation, sink: &IFileOperationPr
     // SAFETY: guaranteed by the caller.
     let progress = unsafe { CancelWindow::progress_of(sink) };
     WATCHED.with(|watched| *watched.borrow_mut() = progress);
-    if !HIDE_PROGRESS.get() {
+    if !HIDE_PROGRESS.get() || WINDOWS_ASKS.get() {
         return;
     }
     // SAFETY: guaranteed by the caller.
@@ -944,7 +941,13 @@ pub(super) unsafe fn finish(
     // about a paste's names). So nothing that can meet a taken name runs here without
     // FOF_NOCONFIRMATION or FOF_RENAMEONCOLLISION (`settled_flags`, `undo_with`).
     let flags = if HIDE_PROGRESS.get() {
-        flags | windows::Win32::UI::Shell::FOF_SILENT | windows::Win32::UI::Shell::FOF_NOERRORUI
+        flags | FOF_SILENT | FOF_NOERRORUI
+    } else {
+        flags
+    };
+    // Its question about items that don't fit the Recycle Bin needs its window (#1132).
+    let flags = if WINDOWS_ASKS.get() {
+        FILEOPERATION_FLAGS(flags.0 & !FOF_SILENT.0)
     } else {
         flags
     };

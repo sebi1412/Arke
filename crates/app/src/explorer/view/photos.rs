@@ -8,7 +8,8 @@
 //! A picture fills its tile, corners rounded, on a faint wash that shows until its thumbnail is
 //! there. Hovering lays a light wash over it and shows its name in a small label; a selected
 //! picture takes the accent's ring and wash, the keyboard's item a thinner ring. Items that aren't
-//! pictures (folders, documents) are square tiles with their icon and name.
+//! pictures (folders, documents) are square tiles with their icon and name. Their marks (cloud
+//! state, shortcut arrow, dimming) are the other views' ([`Decoration`]), laid over the picture.
 
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -30,7 +31,8 @@ use super::super::layout;
 use super::super::photos::Laid;
 use super::super::photos::dates::{Period, Timeline, short_month};
 use super::super::{DropPlace, Explorer, Look};
-use super::cells::{RenamePlace, copy_flash, entry_icon, name_cell};
+use super::cells::{RenamePlace, copy_flash, name_cell};
+use super::decor::Decoration;
 use super::list::{flash_at, sideways_is_not_down};
 use crate::a11y::A11yExt as _;
 use crate::assets::Icon;
@@ -203,7 +205,6 @@ impl Explorer {
             .iter()
             .filter_map(|&ix| entries.get(ix).map(|e| Arc::clone(&e.name)))
             .collect();
-        let cut = self.cut_flags(&names, cx);
         let flash = self.copy_flash_flags(&names, cx);
         let images = self.photo_media(&entries, laid, shown, ahead, cx);
         // Items with no header to read (videos, documents) take their thumbnail's shape.
@@ -220,6 +221,7 @@ impl Explorer {
                 }
             }
         }
+        let marks = self.marks(&entries, &names, shown.iter().copied(), images, icon, cx);
         let renaming = self
             .renaming
             .as_ref()
@@ -242,7 +244,6 @@ impl Explorer {
                     selected: is_selected,
                     cursor: self.cursor == Some(ix) && !(single && is_selected),
                     focused,
-                    cut: cut.get(k).copied().unwrap_or(false),
                     exact: laid.exact.get(ix).copied().unwrap_or(false),
                     size: (cell.w, cell.h),
                     unread,
@@ -251,11 +252,11 @@ impl Explorer {
                     .as_ref()
                     .filter(|(name, _)| *name == entry.name)
                     .map(|(_, rename)| rename.clone());
-                let image = images.get(k).cloned().flatten();
+                let decor = self.decoration(k, entry, &marks);
                 // Sliding from where it was, or fading in, after a few pictures came or went.
                 let ((dx, dy), fade) = moves.at(&entry.name, now);
                 let tile = self
-                    .photo_tile(ix, entry, image, state, icon, rename, cx)
+                    .photo_tile(ix, entry, &decor, state, icon, rename, cx)
                     .left(px(cell.x + dx))
                     .top(px(cell.y - top + dy))
                     .w(px(cell.w))
@@ -331,7 +332,7 @@ impl Explorer {
         &self,
         ix: usize,
         entry: &Entry,
-        image: Option<Arc<RenderImage>>,
+        decor: &Decoration,
         state: TileState,
         icon: Pixels,
         rename: Option<Rename>,
@@ -341,14 +342,14 @@ impl Explorer {
         let radius = theme::r_photo();
         let scale = self.measured.ui_scale;
         // A picture fills the tile; an icon (no thumbnail, or a program's) sits in its middle.
-        let picture = image
-            .as_ref()
+        let picture = decor
+            .picture()
             .filter(|image| is_picture(image, icon, scale));
         let video = file_kind(entry) == FileKind::Video || maybe_transport_stream(entry);
         let pictured =
             picture.is_some() || awaits_picture(file_kind(entry) == FileKind::Image, state.unread);
-        let body: AnyElement = match (picture, &image) {
-            (Some(picture), _) => tile_picture(Arc::clone(picture), state.size)
+        let body: AnyElement = match picture {
+            Some(picture) => tile_picture(Arc::clone(picture), state.size)
                 .debug_selector(move || format!("photo-{ix}-picture"))
                 .rounded(radius)
                 .object_fit(if state.exact {
@@ -356,12 +357,13 @@ impl Explorer {
                 } else {
                     ObjectFit::Contain
                 })
+                .map(|picture| decor.fade_hidden(picture))
                 .into_any_element(),
-            (None, Some(image)) => icon_body(img(Arc::clone(image)).size(icon).into_any_element()),
-            (None, None) if pictured => div().into_any_element(),
-            (None, None) => icon_body(entry_icon(entry, icon)),
+            None if pictured && decor.picture().is_none() => div().into_any_element(),
+            None => icon_body(decor.visual(entry, icon, icon, scale)),
         };
-        let name = self.shown_name_of(entry);
+        let arrow = picture.and_then(|_| decor.arrow_on_picture(icon));
+        let name = decor.name();
         // A picture's name shows when hovered (or always while it is renamed); anything else's
         // under its icon.
         let caption = match rename {
@@ -385,14 +387,7 @@ impl Explorer {
             None => Some(tile_name(name)),
         };
         let play = (video && picture.is_some()).then(play_mark);
-        let badge =
-            super::super::compare::compare_badge(self.compare_mark(&entry.name)).map(|badge| {
-                div()
-                    .absolute()
-                    .top(theme::s_4())
-                    .right(theme::s_4())
-                    .child(badge)
-            });
+        let corner = self.corner_marks(ix, entry, decor);
         let check = self.tile_check(ix, state.selected, cx);
         let ime_anchor =
             (state.focused && self.cursor == Some(ix)).then(|| self.ime_anchor_probe());
@@ -408,14 +403,15 @@ impl Explorer {
             .overflow_hidden()
             .rounded(radius)
             .bg(theme::wash())
-            .when(state.cut, |d| d.opacity(0.5))
+            .map(|tile| decor.dress(tile))
             .child(body)
+            .children(arrow)
             .child(selection_layer(state, radius, &group))
             .children(caption)
             .children(play)
             // Last: GPUI paints in order, so they cover the picture (#746).
             .children(check)
-            .children(badge)
+            .children(corner)
             .children(ime_anchor)
     }
 
@@ -661,7 +657,7 @@ impl Explorer {
     }
 }
 
-/// How an item is drawn: picked, under the keyboard, faded as cut, at its own shape.
+/// How an item's tile is drawn: picked, under the keyboard, at its own shape.
 #[derive(Clone, Copy)]
 #[expect(
     clippy::struct_excessive_bools,
@@ -671,7 +667,6 @@ struct TileState {
     selected: bool,
     cursor: bool,
     focused: bool,
-    cut: bool,
     exact: bool,
     /// The tile's width and height.
     size: (f32, f32),

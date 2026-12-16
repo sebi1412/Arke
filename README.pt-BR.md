@@ -208,6 +208,8 @@ lugar](docs/what-arke-wont-do.md) (em inglês).
   deles exigiria isso; [situação atual](https://github.com/Koimsurai/Arke/discussions/1288).
 - **Rodar como administrador por conta própria.** Só a operação que precisa disso pede.
 - **Suporte especial para um único programa.**
+- **O menu de contexto do próprio Windows** no lugar do menu do Arke. Os itens de outros programas também
+  estão no menu do Arke, todos no primeiro nível se você preferir.
 - **Acesso à rede que você não pediu**, nem telemetria.
 - **Um navegador web** dentro do Arke.
 - **Uma configuração para cada preferência**, nem **qualquer coisa que deixe o Arke mais lento**.

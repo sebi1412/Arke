@@ -211,6 +211,8 @@ können](docs/what-arke-wont-do.md) (auf Englisch).
   ersetzen würde das erfordern; [aktueller Stand](https://github.com/Koimsurai/Arke/discussions/1288).
 - **Sich selbst als Administrator ausführen.** Nur der Vorgang, der es braucht, fragt danach.
 - **Sonderunterstützung für ein einzelnes Programm.**
+- **Das Windows-eigene Kontextmenü** anstelle des Arke-Menüs. Die Einträge anderer Programme stehen auch
+  im Arke-Menü, auf Wunsch alle in der ersten Ebene.
 - **Netzwerkzugriffe, um die Sie nicht gebeten haben**, oder Telemetrie.
 - **Ein Webbrowser** in Arke.
 - **Eine Einstellung für jede Vorliebe** oder **alles, was Arke langsamer macht**.

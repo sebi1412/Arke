@@ -249,6 +249,9 @@ pub(crate) mod tray {
 
     /// Takes the icon away: there is none.
     pub(crate) fn remove() {}
+
+    /// Shows a notification: none here.
+    pub(crate) fn notify(_title: &str, _text: &str) {}
 }
 
 /// HTTPS GETs: Arke has no HTTP stack of its own, and the system's isn't wired up here, so every

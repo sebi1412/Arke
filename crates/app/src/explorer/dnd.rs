@@ -56,7 +56,7 @@ use crate::media::MediaKey;
 use crate::recycle_bin::RecycleBin;
 use crate::shell::{DragImage, DragImageRequest, RecycledItem};
 use crate::theme::{self, UiFont as _};
-pub(crate) use hold::{hold_temp_drop, in_temp_folder, new_drop_folder};
+pub(crate) use hold::{hold_temp_drop, in_temp_folder, new_drop_folder, settle};
 pub(crate) use writable::Writable;
 
 /// Longest edge when decoding the drag image ourselves.

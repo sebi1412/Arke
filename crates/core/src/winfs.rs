@@ -996,23 +996,11 @@ fn volume_of(path: &Path) -> String {
 pub(crate) fn is_network(path: &Path) -> bool {
     /// `GetDriveTypeW`: a network drive.
     const DRIVE_REMOTE: u32 = 4;
-    let text = path.to_string_lossy();
-    if text.starts_with(r"\\?\UNC\") {
-        return true;
-    }
-    if text.starts_with(r"\\") {
-        return !text.starts_with(r"\\?\") && !text.starts_with(r"\\.\");
-    }
-    let mut chars = text.chars();
-    let (Some(letter), Some(':')) = (chars.next(), chars.next()) else {
-        return false;
-    };
-    if !letter.is_ascii_alphabetic() {
-        return false;
-    }
-    let root = wide(Path::new(&format!("{letter}:\\")));
-    // SAFETY: `root` is a NUL-terminated `X:\`; only reads the recorded drive type.
-    (unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) }) == DRIVE_REMOTE
+    crate::path::is_network_with(path, |letter| {
+        let root = wide(Path::new(&format!("{letter}:\\")));
+        // SAFETY: `root` is a NUL-terminated `X:\`; only reads the recorded drive type.
+        (unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) }) == DRIVE_REMOTE
+    })
 }
 
 /// Entries of one `FindFirstFileExW` listing, read as they're asked for.

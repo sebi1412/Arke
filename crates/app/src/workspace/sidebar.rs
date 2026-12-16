@@ -54,11 +54,11 @@ mod tabs;
 mod tiles;
 mod tree;
 
-pub(super) use favorites::favorite_tiles;
+pub(super) use favorites::home_favorites;
 pub(super) use layout::{SectionRuns, TABS_GIVE_WAY, scrolling};
 pub(super) use menu::{MenuFor, SidebarMenu, file_menu};
 pub(super) use sections::{section_hidden, section_menu};
-pub(super) use submenu::SubMenu;
+pub(super) use submenu::{OpenPlaceMenu, SubMenu};
 pub(super) use tabs::tab_layout_button;
 pub(super) use tiles::TILE_LIFT;
 pub(super) use tree::place_default_name;
@@ -74,6 +74,8 @@ pub(super) enum SidebarAction {
     /// A folder in the other side of the active tab, which is split first if it isn't (#1024).
     OpenInSplit(PathBuf),
     TogglePin(PathBuf),
+    /// Adds a file to the favorites, or takes it out (#348).
+    TogglePinFile(PathBuf),
     /// Move a tile down to the pinned list.
     MoveToList(PathBuf),
     /// Move a pinned list entry up to the tiles.
@@ -192,6 +194,16 @@ pub(super) enum SidebarAction {
     /// Puts the folder itself on the clipboard, to be pasted as a copy of it, beside "Copy path"
     /// (D#774: only the path was offered, and pasting it made a text file).
     CopyItem(PathBuf),
+    /// Pastes the clipboard's files into a folder, a drive or a share.
+    PasteInto(PathBuf),
+    /// A folder of the tree itself, as the file list's commands do to one of its folders: cut it,
+    /// name it (in its row) and delete it, for good with `forever` (Shift held).
+    CutItem(PathBuf),
+    RenameFolder(PathBuf),
+    DeleteFolder {
+        path: PathBuf,
+        forever: bool,
+    },
     /// Properties of a folder (`true`: no need to ask the disk) or a file.
     Properties(PathBuf, bool),
     /// A drive (or any folder): Windows Terminal there, File Explorer there.
@@ -657,9 +669,10 @@ impl Sidebar {
     }
 
     /// The box to draw in the tree for `path`, while it is the place being renamed (Home draws
-    /// it instead when it shows).
+    /// it instead when it shows) or the folder (which only the tree has a row for).
     fn place_rename_box(&self, path: &Path) -> Option<Entity<TextInput>> {
-        if self.props.home_open {
+        let folder = self.place_rename.as_ref().is_some_and(|r| r.folder);
+        if self.props.home_open && !folder {
             return None;
         }
         self.place_rename_input(path)
@@ -1132,7 +1145,7 @@ pub(crate) fn reload_places_everywhere(cx: &mut App) {
 pub(crate) fn reload_remote_everywhere(folder: &Path, cx: &mut App) {
     for window in cx.windows() {
         if let Some(workspace) = window.downcast::<Workspace>() {
-            let _ = workspace.update(cx, |ws, _, cx| ws.reload_remote(folder, cx));
+            let _ = workspace.update(cx, |ws, _, cx| ws.reload_remote(folder, None, cx));
         }
     }
 }

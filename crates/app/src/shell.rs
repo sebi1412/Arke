@@ -31,10 +31,11 @@ pub(crate) use crate::platform::types::AssocApp;
 #[cfg(test)]
 pub(crate) use crate::platform::types::Holder;
 pub(crate) use crate::platform::types::{
-    Access, ClipboardData, ClipboardFiles, CloudScan, DragImage, DragImageRequest, DragOffers,
-    FileDetails, FileOp, FolderVisit, Found, ItemFailure, Landing, NetConnect, OpOutcome,
-    OpProgress, OsError, PdfRender, PickRequest, Placed, PutBack, RecycleIds, RecycledItem, Seen,
-    SettledOp, ShellMenu, ShellMenuEntry, TypeApp, Undo, VolumeInfo, WindowRef, tidy_separators,
+    Access, ClipboardData, ClipboardFiles, CloudScan, CloudThumb, DragImage, DragImageRequest,
+    DragOffers, FileDetails, FileOp, FolderVisit, Found, ItemFailure, Landing, NetConnect,
+    OpOutcome, OpProgress, OsError, PdfRender, PickRequest, Placed, PutBack, RecycleIds,
+    RecycledItem, Seen, SettledOp, ShellMenu, ShellMenuEntry, TypeApp, Undo, VolumeInfo, WindowRef,
+    tidy_separators,
 };
 
 /// The system window GPUI draws `window` in, where the platform has one.
@@ -386,6 +387,12 @@ pub(crate) enum ShellError {
     #[error("{}", t!("undo.missing", name = .name))]
     Missing {
         /// The item's name (or recorded location).
+        name: String,
+    },
+    /// What an extraction made, to be undone, has changed since: none of it is removed.
+    #[error("{}", t!("undo.extract_changed", name = .name))]
+    ChangedSince {
+        /// The folder it made.
         name: String,
     },
     /// Another program holds the clipboard.
@@ -773,7 +780,7 @@ pub(crate) struct Place {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(
-    not(windows),
+    not(any(windows, test)),
     expect(dead_code, reason = "WSL and cloud sync roots are Windows'")
 )]
 pub(crate) enum PlaceKind {
@@ -1014,6 +1021,10 @@ pub(crate) fn run_menu_verb(
     shell.invoke_shell_menu(menu.session, id, (0, 0), owner)?;
     Ok(true)
 }
+
+/// The verb of "Share" in the Windows menu. It only works in the process whose window the menu is
+/// in, so it isn't run in the menu host ([`Shell::share`]).
+pub(crate) const SHARE_VERB: &str = "Windows.ModernShare";
 
 pub(crate) trait Shell: Send + Sync + 'static {
     /// Last access time and space on disk of an item. Reads attributes only: a cloud file that is
@@ -1447,14 +1458,11 @@ pub(crate) trait Shell: Send + Sync + 'static {
 
     /// The thumbnail of an online-only cloud file (#1317), fitted within `max_side`, without
     /// downloading it: what the system's thumbnail cache holds, or what a sync client known to
-    /// make thumbnails from its server (OneDrive) gives. Background thread. `Ok(None)`: none.
-    fn cloud_thumbnail(
-        &self,
-        path: &Path,
-        max_side: u32,
-    ) -> Result<Option<arke_core::thumbs::Thumbnail>, ShellError> {
+    /// make thumbnails from its server (OneDrive) gives, which may say it is still getting one.
+    /// Background thread. `Err`: none could be asked for, as for [`Self::video_thumbnail`].
+    fn cloud_thumbnail(&self, path: &Path, max_side: u32) -> Result<CloudThumb, ShellError> {
         let _ = (path, max_side);
-        Ok(None)
+        Ok(CloudThumb::default())
     }
 
     /// The small picture a phone has of one of its photos or videos (#1009), undecoded. Background
@@ -1550,6 +1558,18 @@ pub(crate) trait Shell: Send + Sync + 'static {
         client_point: (i32, i32),
         owner: Option<WindowRef>,
     ) -> Result<(), ShellError>;
+    /// Opens the system's share panel over `owner` for `files`, called `title` there, as
+    /// [`SHARE_VERB`] in the Windows menu does for a window of File Explorer's. Returns at once.
+    /// UI thread.
+    fn share(
+        &self,
+        files: Vec<PathBuf>,
+        title: &str,
+        owner: Option<WindowRef>,
+    ) -> Result<(), ShellError> {
+        let _ = (files, title, owner);
+        Err(ShellError::Unsupported)
+    }
     /// Releases the menu object when the menu closes without a choice. Fire and forget; UI thread safe.
     fn release_shell_menu(&self, session: u64);
     /// Fills and reads a submenu of menu `session` that was empty when the menu was read
@@ -1869,7 +1889,8 @@ pub(crate) trait Shell: Send + Sync + 'static {
     }
     /// Connects to a share (log in, or map a drive letter). On failure returns a user-facing reason. Background thread.
     /// The password is only used for this call and never persisted to the registry ("Reconnect at sign-in" is not set).
-    fn net_connect(&self, request: &NetConnect) -> Result<(), ShellError> {
+    /// `Ok(Some(code))`: connected, but the credentials could not be remembered (Windows' error).
+    fn net_connect(&self, request: &NetConnect) -> Result<Option<u32>, ShellError> {
         let _ = request;
         Err(ShellError::Unsupported)
     }
@@ -1960,11 +1981,15 @@ pub(crate) trait Shell: Send + Sync + 'static {
         (plain, Vec::new())
     }
     /// Of `items` in `dir` (inside a sync root; the flag is whether the item is a folder), the
-    /// ones the shell shows with sync arrows because they are uploading or hold something
-    /// uploading: a folder's own Cloud Files state says in sync meanwhile, and a file the sync
-    /// client hasn't taken over has none (#619). One property read per item; one that can't be
-    /// read is left out. Background thread.
-    fn cloud_pending_items(&self, dir: &Path, items: &[(Arc<str>, bool)]) -> Vec<Arc<str>> {
+    /// ones whose state their attributes don't tell: uploading or holding something uploading (a
+    /// folder's own Cloud Files state says in sync meanwhile, and a file the sync client hasn't
+    /// taken over has none, #619), and folders holding something online-only. One property read
+    /// per item; one that can't be read is left out. Background thread.
+    fn cloud_item_states(
+        &self,
+        dir: &Path,
+        items: &[(Arc<str>, bool)],
+    ) -> Vec<(Arc<str>, arke_core::entry::CloudSync)> {
         let _ = (dir, items);
         Vec::new()
     }
@@ -1984,6 +2009,10 @@ pub(crate) trait Shell: Send + Sync + 'static {
     fn folder_revisit(&self, slot: u64) {
         let _ = slot;
     }
+    /// The system's default sound, for a key that did nothing: typing in the file list when no
+    /// name matches (#1693). Nothing where the system has none. Returns at once, so it may be
+    /// called on the UI thread.
+    fn beep(&self) {}
 }
 
 /// Shortcut file name such as `notes.txt - Shortcut.lnk` (localized; drive roots use the letter).

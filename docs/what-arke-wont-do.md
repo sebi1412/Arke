@@ -45,6 +45,27 @@ Arke has no code written for one particular app, launcher or sync client. Every 
 integration API and the same Windows mechanisms, so one tool's update can't break Arke and every tool
 is treated the same.
 
+## Windows' own context menu
+
+There won't be an option to show Windows' native menu instead of Arke's. Windows shows its menu only
+once every program's extension has answered, which takes a moment with many of them installed and
+longer with a slow one. Arke's menu opens at once, and the extensions are read in a separate process,
+so one that hangs or crashes doesn't take Arke with it. The native menu would also look and work
+unlike the rest of Arke, and a tool that rearranges the menu inside File Explorer only, as Nilesoft
+Shell does by default, wouldn't change it in Arke either.
+
+**Instead:** the items other programs add to Windows' menu are in Arke's too, under "More options".
+
+- To have them all in the first level, turn on "Show More options in the menu itself" in Settings ›
+  Context menu, or hold Shift as you right-click.
+- To have only a few there, use the pin next to them in "More options".
+- Arke's own items can be dragged into another order or turned off, also in Settings › Context menu.
+
+Planned: putting every item where you want it, Cut, Copy, Rename and Delete and other programs' items
+included. Submenus of your own are being considered together with custom commands
+([#218](https://github.com/Koimsurai/Arke/issues/218)). If something still doesn't fit after that, an
+issue that names the item and where it should go helps most.
+
 ## Network access you didn't ask for
 
 Arke connects only to the places you add (network shares, SFTP, WebDAV) and to GitHub to check for

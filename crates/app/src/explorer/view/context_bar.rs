@@ -360,7 +360,7 @@ impl Explorer {
                 Item::Sync
                     if shown
                         && self.pane.pair_toggles
-                        && !self.locked
+                        && self.pane.syncable
                         && !fold.toggles_folded() =>
                 {
                     let sync = self.render_sync_toggle(cx);
@@ -690,7 +690,7 @@ impl Explorer {
         // Synchronized browsing and compare (the last pane of a split tab), unless hidden. A
         // pinned tab has no synchronized browsing.
         let toggles = if self.pane.pair_toggles {
-            let sync = !self.locked && bar.shows(Item::Sync);
+            let sync = self.pane.syncable && bar.shows(Item::Sync);
             let n = u8::from(sync) + u8::from(bar.shows(Item::Compare));
             toggle * f32::from(n)
         } else {

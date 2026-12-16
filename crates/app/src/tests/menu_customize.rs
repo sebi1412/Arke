@@ -127,6 +127,26 @@ fn the_new_entries_are_grouped_and_move_to_new_folder_can_be_hidden(cx: &mut Tes
     }
 }
 
+/// The blank-space menu's "Sort by" goes with "View" and "Refresh": the one switch of the list
+/// turns all three off (#1372).
+#[gpui::test]
+fn turning_view_off_takes_sort_by_off_too(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    fs.insert_dir(r"C:\v", vec![file("a.txt", 1)]);
+    let (view, cx) = setup(cx, fs, Arc::default(), r"C:\v");
+    wait_until(cx, &view, "load", loaded(r"C:\v"));
+    let sort = format!("{} ›", t!("settings.sort_by"));
+    right_click(&view, cx, None);
+    let labels = menu_labels(&view, cx).unwrap();
+    assert!(labels.contains(&sort), "{labels:?}");
+    cx.simulate_keystrokes("escape");
+
+    change(cx, |st| st.menu_hidden = vec!["view".into()]);
+    right_click(&view, cx, None);
+    let labels = menu_labels(&view, cx).unwrap();
+    assert!(!labels.contains(&sort), "{labels:?}");
+}
+
 /// Settings › Context menu: a row dragged onto another takes its place, the list and the
 /// preview follow at once, and only a changed order is stored. Reset puts it back (#263).
 #[gpui::test]

@@ -12,9 +12,9 @@ use super::storage::{Column, NAME_CHUNK, Names, entry_name};
 use super::{
     ATTR_DIRECTORY, ATTR_HIDDEN, ATTR_NOT_HERE, ATTR_SYSTEM, BuildProgress, BuildRules, FLAG_CLOUD,
     FLAG_DIR, FLAG_HIDDEN, FLAG_LINK, FLAG_PRUNED, IN_SKIPPED, Index, Lister, NO_PARENT, Node,
-    RULE_SKIPPED, RootDrive, SKIPPED_CLUSTER, SKIPPED_UNKNOWN, SKIPPED_WORDS, attr_byte,
-    cloud_file, descends_into, is_build_dir, is_skipped_dir, lists_into, path_key, roots_label,
-    unix_secs,
+    RULE_SKIPPED, RootDrive, RootFailure, SKIPPED_CLUSTER, SKIPPED_UNKNOWN, SKIPPED_WORDS,
+    attr_byte, cloud_file, descends_into, is_build_dir, is_skipped_dir, lists_into, path_key,
+    roots_label, unix_secs,
 };
 use crate::entry::{Entry, EntryKind};
 use crate::fs::Fs;
@@ -223,27 +223,29 @@ enum Listing {
     Complete(Vec<Entry>),
     /// The listing ended with an error partway (the connection dropped): what came before.
     Incomplete(Vec<Entry>),
-    /// The folder couldn't be listed at all.
-    Failed,
+    /// The folder couldn't be listed at all, and why.
+    Failed(RootFailure),
 }
 
 impl Listing {
     fn of(listed: io::Result<crate::fs::DirIter>) -> Self {
-        let Ok(iter) = listed else {
-            return Self::Failed;
+        let iter = match listed {
+            Ok(iter) => iter,
+            Err(err) => return Self::Failed(RootFailure::of(&err)),
         };
         let mut entries = Vec::new();
-        let mut complete = true;
+        let mut failed = None;
         for item in iter {
             match item {
                 Ok(entry) => entries.push(entry),
-                Err(_) => complete = false,
+                Err(err) => failed = Some(RootFailure::of(&err)),
             }
         }
-        if complete {
-            Self::Complete(entries)
-        } else {
-            Self::Incomplete(entries)
+        match failed {
+            None => Self::Complete(entries),
+            // Not one item before the error: that is no empty folder.
+            Some(why) if entries.is_empty() => Self::Failed(why),
+            Some(_) => Self::Incomplete(entries),
         }
     }
 }
@@ -368,8 +370,9 @@ impl<'a> Reuse<'a> {
     }
 
     /// Copies everything below old folder `was` (any depth) under new folder `id`, for a folder
-    /// that couldn't be listed this time; returns how many.
-    fn copy_subtree(&self, was: u32, id: u32, index: &mut Index) -> usize {
+    /// that couldn't be listed this time; returns how many. Folders `rules` exclude by now come
+    /// without their contents.
+    fn copy_subtree(&self, was: u32, id: u32, index: &mut Index, rules: &BuildRules) -> usize {
         let old = self.old;
         let mut queue = std::collections::VecDeque::from([(was, id)]);
         let mut copied = 0;
@@ -389,7 +392,12 @@ impl<'a> Reuse<'a> {
                 };
                 copied += 1;
                 if node.flags() & (FLAG_DIR | FLAG_LINK | FLAG_PRUNED) == FLAG_DIR {
-                    queue.push_back((c, new));
+                    // The path is only needed with exclusions.
+                    if !rules.excluded.is_empty() && rules.excludes(&index.path_of(new)) {
+                        index.nodes.owned()[new as usize].add_flags(FLAG_PRUNED);
+                    } else {
+                        queue.push_back((c, new));
+                    }
                 }
             }
         }
@@ -468,15 +476,18 @@ impl Index {
             rules,
             list,
             None,
+            None,
         )
     }
 
     /// Like [`Index::build_listed`], but the roots it walks on a hard disk (`drives`, in the
     /// order of `roots`) are walked by one thread per disk, depth first and one root of a disk
-    /// after the other ([`RootDrive::Seeking`]); the others share the `threads` as before.
+    /// after the other ([`RootDrive::Seeking`]); the others share the `threads` as before. A root
+    /// that is away ([`RootFailure::Away`]) gets what `keep`, the index this one replaces, has
+    /// below it; one that is denied stays empty.
     #[expect(
         clippy::too_many_arguments,
-        reason = "build_listed's inputs and the drives the roots are on"
+        reason = "build_listed's inputs, the drives the roots are on and the index it replaces"
     )]
     pub fn build_on_drives(
         fs: &dyn Fs,
@@ -488,6 +499,7 @@ impl Index {
         thread_init: &(dyn Fn() + Sync),
         rules: &BuildRules,
         list: Lister,
+        keep: Option<&Self>,
     ) -> Self {
         Self::walk(
             fs,
@@ -500,13 +512,14 @@ impl Index {
             rules,
             list,
             None,
+            keep,
         )
     }
 
-    /// Whether the walk behind `progress` couldn't list one of its roots (an offline share):
-    /// what it built is empty there and must not replace a good index.
+    /// Whether the walk behind `progress` couldn't list one of its roots
+    /// ([`BuildProgress::failed_roots`] says which and why).
     pub fn roots_failed(progress: &BuildProgress) -> bool {
-        progress.failed_roots.load(Ordering::Relaxed) > 0
+        !progress.failed_roots.lock().is_empty()
     }
 
     /// Walks `old`'s roots again, but takes a folder's contents from `old` instead of listing it
@@ -539,6 +552,7 @@ impl Index {
             rules,
             &|_, _| Err(io::ErrorKind::Unsupported.into()),
             Some((old, relist)),
+            None,
         )
     }
 
@@ -558,6 +572,7 @@ impl Index {
         rules: &BuildRules,
         list: Lister,
         old: Option<(&Self, &[PathBuf])>,
+        keep: Option<&Self>,
     ) -> Self {
         let mut reuse = old.map(|(old, relist)| Reuse::new(old, relist));
         let mut index = Self {
@@ -585,11 +600,15 @@ impl Index {
         // Roots to walk, with their lanes: queued once all are known, so the roots of one hard
         // disk are walked in the order given.
         let mut walked: Vec<(usize, Folder)> = Vec::new();
+        // Each root's node with its place in `roots`, and the ones that couldn't be listed.
+        let mut root_ids: Vec<(u32, usize)> = Vec::with_capacity(roots.len());
+        let mut failed: Vec<(usize, RootFailure)> = Vec::new();
         for (i, root) in roots.iter().enumerate() {
             let name = root.to_string_lossy();
             let Some(id) = index.push(NO_PARENT, &name, FLAG_DIR, 0, 0) else {
                 continue;
             };
+            root_ids.push((id, i));
             if let Some(reuse) = reuse.as_mut() {
                 reuse.add_root(id, &name);
             }
@@ -694,15 +713,15 @@ impl Index {
                         index.mtimes.owned()[parent as usize] = 0;
                         entries
                     }
-                    Listing::Failed => {
-                        if index.nodes[parent as usize].parent() == NO_PARENT {
-                            progress.failed_roots.fetch_add(1, Ordering::Relaxed);
+                    Listing::Failed(why) => {
+                        if let Some(&(_, root)) = root_ids.iter().find(|(id, _)| *id == parent) {
+                            failed.push((root, why));
                         } else if let Some(reuse) = reuse.as_ref()
                             && let Some(was) = reuse.old_of(parent)
                         {
                             // Unreadable now (the share dropped, access changed): keep what the
                             // last walk found there rather than nothing.
-                            let kept = reuse.copy_subtree(was, parent, &mut index);
+                            let kept = reuse.copy_subtree(was, parent, &mut index, rules);
                             progress.scanned.fetch_add(kept, Ordering::Relaxed);
                         }
                         continue;
@@ -775,10 +794,42 @@ impl Index {
             drop(lanes);
         });
         progress.partial.lock().take();
+        // Nothing listed at all: the caller keeps the index it has.
+        if failed.len() < roots.len()
+            && !cancel.load(Ordering::Relaxed)
+            && let Some(old) = old.map(|(old, _)| old).or(keep)
+        {
+            let away: Vec<u32> = root_ids
+                .iter()
+                .filter(|(_, root)| failed.contains(&(*root, RootFailure::Away)))
+                .map(|(id, _)| *id)
+                .collect();
+            let kept = index.keep_roots(&away, old, rules);
+            progress.scanned.fetch_add(kept, Ordering::Relaxed);
+        }
+        *progress.failed_roots.lock() = failed;
         index.dedup = None;
         // Not shrunk here: it's usually saved and mapped right away, and shrinking copies every
         // column while the old one is still allocated (see [`Index::shrink_to_fit`]).
         index
+    }
+
+    /// Gives the roots `away` (node ids), which are away for now, what `old` has below them: a
+    /// drive that can't be read this time isn't an empty one (#1499). Returns how many items.
+    fn keep_roots(&mut self, away: &[u32], old: &Self, rules: &BuildRules) -> usize {
+        if away.is_empty() {
+            return 0;
+        }
+        let mut reuse = Reuse::new(old, &[]);
+        let mut kept = 0;
+        for &id in away {
+            let name = self.name(&self.nodes[id as usize]).to_owned();
+            reuse.add_root(id, &name);
+            if let Some(was) = reuse.old_of(id) {
+                kept += reuse.copy_subtree(was, id, self, rules);
+            }
+        }
+        kept
     }
 
     /// While a first build runs (`progress.want_partial`), hands a copy of what's walked so far to

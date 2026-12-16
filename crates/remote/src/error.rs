@@ -39,6 +39,13 @@ pub enum RemoteError {
     /// The server rejected the credentials.
     #[error("{}", t!("remote.login_failed"))]
     LoginFailed,
+    /// No password was given and the SSH agent gave no key to try: none is running, or it holds
+    /// none (#1628).
+    #[error("{}", t!("remote.no_agent_key"))]
+    NoAgentKey,
+    /// No password was given and the server took none of the SSH agent's keys (#1628).
+    #[error("{}", t!("remote.agent_refused"))]
+    AgentRefused,
     /// First connection to this server: its key must be confirmed.
     #[error("{}", t!("remote.host_unknown", fingerprint = .0.fingerprint))]
     HostKeyUnknown(HostKey),
@@ -102,6 +109,8 @@ impl RemoteError {
                 FailKind::Offline
             }
             Self::NeedsLogin
+            | Self::NoAgentKey
+            | Self::AgentRefused
             | Self::LoginFailed
             | Self::HostKeyUnknown(_)
             | Self::HostKeyChanged(_)
@@ -124,9 +133,12 @@ impl RemoteError {
     pub fn into_io(self) -> io::Error {
         let kind = match &self {
             Self::NotFound | Self::DeviceGone => io::ErrorKind::NotFound,
-            Self::Denied | Self::NeedsLogin | Self::LoginFailed | Self::Locked => {
-                io::ErrorKind::PermissionDenied
-            }
+            Self::Denied
+            | Self::NeedsLogin
+            | Self::NoAgentKey
+            | Self::AgentRefused
+            | Self::LoginFailed
+            | Self::Locked => io::ErrorKind::PermissionDenied,
             Self::ReadOnly => io::ErrorKind::ReadOnlyFilesystem,
             Self::Exists => io::ErrorKind::AlreadyExists,
             Self::Timeout => io::ErrorKind::TimedOut,

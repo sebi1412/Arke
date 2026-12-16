@@ -2,6 +2,41 @@
 
 use super::*;
 
+/// A drive letter first seen when it was no local disk (nothing plugged in there, or still
+/// mounting) gets thumbnails once a disk comes there: drives coming or going have each letter
+/// asked again (#1380). Until then it keeps what it was.
+#[gpui::test]
+#[cfg(windows)]
+fn a_disk_plugged_in_later_gets_thumbnails(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    fs.insert_dir(r"C:\x", vec![file("a.txt", 1)]);
+    let shell = Arc::new(FakeShell::default());
+    let (view, cx) = setup(cx, fs, Arc::clone(&shell), r"C:\x");
+    wait_until(cx, &view, "load", loaded(r"C:\x"));
+    let usb = Path::new(r"E:\photos");
+    let ask = |cx: &mut VisualTestContext| {
+        cx.update(|_, cx| {
+            let store = crate::media::MediaStore::existing(cx).expect("the store");
+            store.update(cx, |store, _| {
+                (store.media_allowed(usb), store.known_remote(usb))
+            })
+        })
+    };
+    let wait_for = |cx: &mut VisualTestContext, want: (bool, bool), what: &str| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while ask(cx) != want {
+            assert!(Instant::now() < deadline, "{what}: {:?}", ask(cx));
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    wait_for(cx, (false, true), "asked before anything was plugged in");
+    shell.local_disks.lock().push(PathBuf::from(r"E:\"));
+    cx.update(|_, cx| crate::media::MediaStore::drives_changed(cx));
+    assert_eq!(ask(cx), (false, true), "as it was until the answer comes");
+    wait_for(cx, (true, false), "asked again once a disk came");
+}
+
 /// Types the theme has no icon for (a CAD drawing) get Windows' icon for the type, asked once
 /// per extension and also on a network share, where file icons and thumbnails aren't loaded.
 /// Types no program registered keep the theme icon; known ones never ask.
@@ -506,7 +541,11 @@ fn online_only_files_ask_for_their_cloud_thumbnail(cx: &mut TestAppContext) {
     let fs = FakeFs::new();
     fs.insert_dir(
         r"C:\OneDrive\pics",
-        vec![online("trip.jpg"), online("uncached.jpg")],
+        vec![
+            online("later.jpg"),
+            online("trip.jpg"),
+            online("uncached.jpg"),
+        ],
     );
     let shell = Arc::new(FakeShell::default());
     let (view, cx) = setup(cx, Arc::clone(&fs), Arc::clone(&shell), r"C:\OneDrive\pics");
@@ -514,10 +553,17 @@ fn online_only_files_ask_for_their_cloud_thumbnail(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("ctrl-shift-2");
     let trip = PathBuf::from(r"C:\OneDrive\pics\trip.jpg");
     let uncached = PathBuf::from(r"C:\OneDrive\pics\uncached.jpg");
+    let later = PathBuf::from(r"C:\OneDrive\pics\later.jpg");
     let deadline = Instant::now() + Duration::from_secs(20);
-    while loaded_media(&view, cx) != [(trip.clone(), MediaKind::Cloud)]
+    // One on its way is asked for again until it is there (#1626).
+    while loaded_media(&view, cx)
+        != [
+            (later.clone(), MediaKind::Cloud),
+            (trip.clone(), MediaKind::Cloud),
+        ]
         || !shell.cloud_thumbs.lock().contains(&uncached)
     {
+        cx.executor().advance_clock(Duration::from_millis(100));
         assert!(
             Instant::now() < deadline,
             "cloud thumbnails not asked: {:?} {:?}",
@@ -532,6 +578,9 @@ fn online_only_files_ask_for_their_cloud_thumbnail(cx: &mut TestAppContext) {
         shell.video_thumbs.lock().is_empty(),
         "never through the providers that read the file"
     );
+    let asked = shell.cloud_thumbs.lock().clone();
+    assert_eq!(asked.iter().filter(|p| **p == later).count(), 3);
+    assert_eq!(asked.iter().filter(|p| **p == uncached).count(), 1);
     // The one with none: its type's icon from now on.
     assert_ne!(
         key(&online("uncached.jpg"), Some(192)).map(|k| k.kind),

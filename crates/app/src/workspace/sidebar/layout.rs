@@ -254,6 +254,10 @@ impl Sidebar {
         let shelf_hidden = settings.is_hidden(SidebarSection::Shelf);
         let recycle_hidden = settings.is_hidden(SidebarSection::RecycleBin);
         let favorites_hidden = settings.is_hidden(SidebarSection::Favorites);
+        // Whether the favorites draw a list of folder rows (not just tiles, or a heading folded).
+        let favorites_listed = !favorites_hidden
+            && !settings.is_collapsed(SidebarSection::Favorites)
+            && !settings.pinned.is_empty();
         // While the layout editor is open, a hidden section keeps its place, faded.
         let editing = crate::layout::marks::on();
         let mut items: Vec<AnyElement> = Vec::new();
@@ -269,6 +273,10 @@ impl Sidebar {
             let rule = !items.is_empty() || below_tabs;
             let under_favorites =
                 matches!(last, Some(Item::Favorites | Item::RecycleBin | Item::Shelf));
+            // Their icon lines up with the favorites' rows (after a tree chevron's room) only
+            // under a list of them; as a section of their own, with Home's and the headings'
+            // (#1028).
+            let indented = under_favorites && favorites_listed;
             match section {
                 Item::Home => {
                     if let Some(row) = self.render_home_button(true, cx) {
@@ -301,7 +309,7 @@ impl Sidebar {
                         if rule && !under_favorites {
                             items.push(section_rule("open-recycle"));
                         }
-                        items.push(self.render_recycle_section(cx));
+                        items.push(self.render_recycle_section(indented, cx));
                     }
                 }
                 // The Shelf's rows (#323, #1028).
@@ -314,7 +322,7 @@ impl Sidebar {
                         if rule && !under_favorites {
                             items.push(section_rule("shelf-row"));
                         }
-                        items.extend(self.render_shelf(cx));
+                        items.extend(self.render_shelf(indented, cx));
                     }
                 }
                 Item::ThisPc => {

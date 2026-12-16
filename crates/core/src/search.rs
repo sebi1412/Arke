@@ -1424,6 +1424,33 @@ mod tests {
         );
     }
 
+    /// #1648: names with a full-width mark or an emoji that end with the text typed are exact
+    /// matches, not similar ones.
+    #[test]
+    #[cfg_attr(not(windows), ignore = "written with Windows paths")]
+    fn non_ascii_names_ending_with_the_text_are_exact_matches() {
+        let fs = FakeFs::new();
+        fs.insert_dir(
+            r"C:\v",
+            vec![
+                file("72_娜维娅！_x.png"),
+                file("4_🌷_x.png"),
+                file("plain.png"),
+                file("other.txt"),
+            ],
+        );
+        let (sink, rx) = collect();
+        let svc = SearchService::new(fs, sink);
+        let query = Query {
+            names: NameMatch::Similar,
+            ..Query::parse(".png", Clock::default())
+        };
+        let g = svc.start_parsed(PathBuf::from(r"C:\v"), false, query);
+        let r = settle(&rx, g);
+        assert_eq!(sorted(&r), ["4_🌷_x.png", "72_娜维娅！_x.png", "plain.png"]);
+        assert_eq!(r.similar, 0, "all three have the text as typed");
+    }
+
     /// A tab that never searches has no search thread, and what it is told before its first search
     /// (stop on leaving a folder, a query) queues nothing.
     #[test]

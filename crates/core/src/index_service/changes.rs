@@ -13,7 +13,7 @@ use super::{
     RELIST_WAIT_MAX, RESCAN_MIN_GAP, Rebuild, SETTLE, Shared, spawn,
 };
 use crate::fs::WatchEvent;
-use crate::index::{Seen, descends_into, is_indexable};
+use crate::index::{RootFailure, Seen, descends_into, is_indexable};
 use crate::journal::Cursor;
 
 impl Shared {
@@ -26,9 +26,17 @@ impl Shared {
         self.watch_roots_at(weak, &which);
     }
 
+    /// Watches the roots at `which`, but none there is no permission to list: nothing of it is in
+    /// the index, and it can't be watched either.
     pub(super) fn watch_roots_at(&self, weak: &Weak<Self>, which: &[usize]) {
         let mut all = true;
-        for root in which.iter().filter_map(|&i| self.opts.roots.get(i)) {
+        for (i, root) in which
+            .iter()
+            .filter_map(|&i| self.opts.roots.get(i).map(|root| (i, root)))
+        {
+            if self.root_failure(i) == Some(RootFailure::Denied) {
+                continue;
+            }
             let weak = Weak::clone(weak);
             let watched = self.fs.watch_tree(
                 root,
@@ -40,6 +48,10 @@ impl Shared {
             );
             match watched {
                 Ok(w) => self.watchers.lock().push(w),
+                // The watcher's own error doesn't say so (it calls such a drive not found).
+                Err(_) if self.probe_root(i) == Some(RootFailure::Denied) => {
+                    self.note_root(i, Some(RootFailure::Denied));
+                }
                 Err(err) => {
                     all = false;
                     log::warn!("cannot watch {}: {err}", root.display());
@@ -60,8 +72,7 @@ impl Shared {
     pub(super) fn is_current(&self) -> bool {
         let journaled = self.journaled.lock().clone();
         let caught_up = self.caught_up.lock().clone();
-        let watched =
-            (0..self.opts.roots.len()).any(|i| !journaled.get(i).copied().unwrap_or(false));
+        let watched = self.has_unjournaled();
         let journals_ok = (0..self.opts.roots.len()).all(|i| {
             !journaled.get(i).copied().unwrap_or(false)
                 || caught_up.get(i).copied().unwrap_or(false)

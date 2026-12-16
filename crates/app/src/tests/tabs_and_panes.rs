@@ -63,6 +63,97 @@ fn tabs_open_switch_and_close(cx: &mut TestAppContext) {
     ws.update(cx, |ws, cx| assert_eq!(tab_paths(ws, cx).len(), 3));
 }
 
+/// Ctrl+Enter on several selected folders opens each in a tab of its own, in the list's order,
+/// with the first in front; the files among them are left alone.
+#[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
+fn ctrl_enter_opens_every_selected_folder(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    fs.insert_dir(
+        r"C:\t",
+        vec![dir("one"), dir("three"), dir("two"), file("f.txt", 1)],
+    );
+    for name in ["one", "three", "two"] {
+        fs.insert_dir(Path::new(r"C:\t").join(name), Vec::new());
+    }
+    let (ws, cx) = setup_workspace(cx, fs, r"C:\t");
+    let view = ws.update(cx, |ws, _| ws.active_view().clone());
+    wait_until(cx, &view, "load", loaded(r"C:\t"));
+    view.update(cx, |v, cx| {
+        v.selection
+            .select_names(["one".into(), "two".into(), "f.txt".into()]);
+        v.cursor = Some(0);
+        cx.notify();
+    });
+    cx.simulate_keystrokes("ctrl-enter");
+    cx.run_until_parked();
+    ws.update(cx, |ws, cx| {
+        assert_eq!(
+            tab_paths(ws, cx),
+            [r"C:\t", r"C:\t\one", r"C:\t\two"].map(|p| Some(PathBuf::from(p)))
+        );
+        assert_eq!(ws.active, 1, "the first in front");
+    });
+}
+
+/// The menu of several selected folders opens them all, each in a tab or a window of its own. With
+/// a file among them, or only files, the menu has neither row.
+#[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
+fn the_menu_of_several_folders_opens_them_all(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    fs.insert_dir(
+        r"C:\t",
+        vec![
+            dir("one"),
+            dir("three"),
+            dir("two"),
+            file("f.txt", 1),
+            file("g.txt", 1),
+        ],
+    );
+    for name in ["one", "three", "two"] {
+        fs.insert_dir(Path::new(r"C:\t").join(name), Vec::new());
+    }
+    let (ws, cx) = setup_workspace(cx, fs, r"C:\t");
+    let view = ws.update(cx, |ws, _| ws.active_view().clone());
+    wait_until(cx, &view, "load", loaded(r"C:\t"));
+    let rows = [t!("menu.open_in_new_tab"), t!("menu.open_new_window")].map(String::from);
+    let menu_on = |cx: &mut VisualTestContext, names: &[&str]| {
+        let row = view.update(cx, |v, _| {
+            v.selection
+                .select_names(names.iter().map(|n| Arc::<str>::from(*n)));
+            view_names(v).iter().position(|n| n == names[0])
+        });
+        right_click(&view, cx, row);
+        let labels = menu_labels(&view, cx).expect("the menu is open");
+        rows.clone().map(|row| labels.contains(&row))
+    };
+
+    for names in [["one", "f.txt"], ["f.txt", "g.txt"]] {
+        assert_eq!(menu_on(cx, &names), [false, false], "{names:?}");
+        cx.simulate_keystrokes("escape");
+    }
+
+    assert_eq!(menu_on(cx, &["one", "two"]), [true, true]);
+    let _ = crate::instance::take_new_windows();
+    run_command(&view, cx, MenuCommand::OpenInNewWindow);
+    assert_eq!(
+        crate::instance::take_new_windows(),
+        [r"C:\t\one", r"C:\t\two"].map(|p| Some(PathBuf::from(p)))
+    );
+
+    assert_eq!(menu_on(cx, &["one", "two"]), [true, true]);
+    run_command(&view, cx, MenuCommand::OpenInNewTab);
+    ws.update(cx, |ws, cx| {
+        assert_eq!(
+            tab_paths(ws, cx),
+            [r"C:\t", r"C:\t\one", r"C:\t\two"].map(|p| Some(PathBuf::from(p)))
+        );
+        assert_eq!(ws.active, 1, "the first in front");
+    });
+}
+
 #[gpui::test]
 #[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn ctrl_t_opens_typed_paths_recent_folders_and_splits(cx: &mut TestAppContext) {

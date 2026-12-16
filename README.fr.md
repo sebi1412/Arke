@@ -215,6 +215,8 @@ place](docs/what-arke-wont-do.md) (en anglais).
   Enregistrer l'exigerait ; [où en est le sujet](https://github.com/Koimsurai/Arke/discussions/1288).
 - **S'exécuter seul en tant qu'administrateur.** Seule l'opération qui en a besoin le demande.
 - **Une prise en charge spéciale pour un seul programme.**
+- **Le menu contextuel de Windows** à la place de celui d'Arke. Les éléments des autres programmes sont
+  aussi dans le menu d'Arke, tous au premier niveau si vous le souhaitez.
 - **Un accès réseau que vous n'avez pas demandé**, ou de la télémétrie.
 - **Un navigateur web** dans Arke.
 - **Un paramètre pour chaque préférence**, ou **tout ce qui ralentit Arke**.

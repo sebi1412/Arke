@@ -1,14 +1,16 @@
 //! Settings > Keyboard shortcuts: every command with its keys. Click a key to record a new one,
 //! Esc cancels, and Backspace is a key like any other (#881 #891); a row's "×" takes its keys away.
 //! The commands are a list for a screen reader (#881): each row is an item named by the command and
-//! its keys, Up and Down move between the rows, and Enter on a row starts recording.
+//! its keys. The list is one Tab stop (the row the keyboard was last on): Up, Down, Home, End, Page
+//! Up and Page Down move between the rows, Enter or Space on a row starts recording, Delete takes
+//! its keys away, and Tab goes on to the row's own buttons and then out of the list.
 //! A key another command has is shown with a choice to swap the two.
 //! A command whose keys were changed has the "modified" bar and "↺" every changed setting has.
 //!
 //! Only changes are stored (`Settings::shortcuts`); `commands.rs` rebinds the keys when they
 //! change, so a new shortcut works at once.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -36,14 +38,22 @@ pub(super) struct Page {
     /// The keyboard's stop on each command's row, by command: the rows are a list the arrow keys
     /// move along (#881), so each keeps its focus from one frame to the next.
     rows: Rc<RefCell<HashMap<&'static str, FocusHandle>>>,
+    /// The command whose row is the list's Tab stop now (see `section`).
+    current: Cell<Option<&'static str>>,
 }
 
 /// Where the keyboard stands on a command's row, and the rows the arrow keys go to from it.
 struct RowFocus {
     this: FocusHandle,
-    above: Option<FocusHandle>,
-    below: Option<FocusHandle>,
+    /// Every row's stop, top to bottom, and this row's place among them.
+    stops: Rc<[FocusHandle]>,
+    row: usize,
+    /// Whether this row is the list's one Tab stop (its buttons are, too).
+    tab_stop: bool,
 }
+
+/// How many rows Page Up and Page Down move.
+const PAGE_ROWS: usize = 8;
 
 struct Recording {
     /// The command getting a new key.
@@ -67,6 +77,7 @@ impl Page {
             _search: subscription,
             recording: None,
             rows: Rc::default(),
+            current: Cell::new(None),
         }
     }
 }
@@ -137,6 +148,13 @@ impl SettingsPanel {
         Self::assign_shortcut(id, chord, false, cx);
     }
 
+    /// Takes every key of `id` away.
+    fn clear_shortcut(id: &'static str, cx: &mut App) {
+        SettingsStore::global(cx).update(cx, |store, cx| {
+            store.update(|s| commands::clear(&mut s.shortcuts, id), cx);
+        });
+    }
+
     fn assign_shortcut(id: &'static str, chord: String, swap: bool, cx: &mut App) {
         SettingsStore::global(cx).update(cx, |store, cx| {
             store.update(|s| commands::assign(&mut s.shortcuts, id, &chord, swap), cx);
@@ -157,6 +175,47 @@ fn button(
         .a11y_button(label)
         .key_stop()
         .on_click(on_click)
+}
+
+/// The focus handles of the rows `shown`, and the command whose row is the list's Tab stop: one
+/// for the whole list, which moves with the keyboard (#881). It is the row that has the focus (or
+/// a button of its own that has it), else the one it was last on, else the first.
+fn row_stops(
+    page: &Page,
+    shown: &[(usize, &'static Command)],
+    window: &Window,
+    cx: &mut Context<SettingsPanel>,
+) -> (Option<&'static str>, Rc<[FocusHandle]>) {
+    let handles: Vec<FocusHandle> = {
+        let mut known = page.rows.borrow_mut();
+        shown
+            .iter()
+            .map(|(_, command)| {
+                known
+                    .entry(command.id)
+                    .or_insert_with(|| cx.focus_handle().tab_index(0))
+                    .clone()
+            })
+            .collect()
+    };
+    let current = shown
+        .iter()
+        .zip(&handles)
+        .find(|(_, handle)| handle.contains_focused(window, cx))
+        .map(|((_, command), _)| command.id)
+        .or_else(|| {
+            page.current
+                .get()
+                .filter(|id| shown.iter().any(|(_, command)| command.id == *id))
+        })
+        .or_else(|| shown.first().map(|(_, command)| command.id));
+    page.current.set(current);
+    let stops = shown
+        .iter()
+        .zip(handles)
+        .map(|((_, command), handle)| handle.tab_stop(Some(command.id) == current))
+        .collect();
+    (current, stops)
 }
 
 /// The category: search box with "Reset all", then one row per command.
@@ -212,26 +271,16 @@ pub(super) fn section(
         .into_any_element();
 
     let recording = page.recording.as_ref();
-    let stops: Vec<FocusHandle> = {
-        let mut known = page.rows.borrow_mut();
-        shown
-            .iter()
-            .map(|(_, command)| {
-                known
-                    .entry(command.id)
-                    .or_insert_with(|| cx.focus_handle().tab_index(0).tab_stop(true))
-                    .clone()
-            })
-            .collect()
-    };
+    let (current, stops) = row_stops(page, &shown, window, cx);
     let rows: Vec<AnyElement> = shown
         .iter()
         .enumerate()
         .map(|(row, (ix, command))| {
             let focus = RowFocus {
                 this: stops[row].clone(),
-                above: row.checked_sub(1).map(|above| stops[above].clone()),
-                below: stops.get(row + 1).cloned(),
+                stops: Rc::clone(&stops),
+                row,
+                tab_stop: Some(command.id) == current,
             };
             command_row(row, *ix, command, (overrides, recording), focus, cx)
         })
@@ -275,6 +324,9 @@ fn command_row(
     cx: &mut Context<SettingsPanel>,
 ) -> AnyElement {
     let id = command.id;
+    // The list is one Tab stop: only the row the keyboard last stood on and its buttons are in
+    // the Tab order (#881).
+    let in_tab_order = focus.tab_stop;
     let mine = recording.filter(|r| r.id == id);
     let changed = overrides.contains_key(id);
     let keys = commands::keys_of(command, overrides);
@@ -406,10 +458,19 @@ fn command_row(
     let reset = (changed && mine.is_none()).then(|| {
         let row_focus = focus.this.clone();
         let label = t!("settings.reset_row", name = command.label()).into_owned();
-        crate::components::IconButton::new(("shortcut-reset", ix), Icon::Restore, label.clone())
-            .size(crate::components::IconButtonSize::Medium)
-            .quiet()
-            .key_stop()
+        let button = crate::components::IconButton::new(
+            ("shortcut-reset", ix),
+            Icon::Restore,
+            label.clone(),
+        )
+        .size(crate::components::IconButtonSize::Medium)
+        .quiet();
+        let button = if in_tab_order {
+            button.key_stop()
+        } else {
+            button
+        };
+        button
             .selector(format!("shortcut-reset-{id}"))
             .tooltip(crate::workspace::tooltip(label))
             .on_click(move |_: &ClickEvent, window, cx| {
@@ -436,10 +497,16 @@ fn command_row(
     let clear = (!keys.is_empty() && mine.is_none()).then(|| {
         let row_focus = focus.this.clone();
         let label = t!("shortcuts.clear", name = command.label()).into_owned();
-        crate::components::IconButton::new(("shortcut-clear", ix), Icon::Close, label.clone())
-            .size(crate::components::IconButtonSize::Small)
-            .quiet()
-            .key_stop()
+        let button =
+            crate::components::IconButton::new(("shortcut-clear", ix), Icon::Close, label.clone())
+                .size(crate::components::IconButtonSize::Small)
+                .quiet();
+        let button = if in_tab_order {
+            button.key_stop()
+        } else {
+            button
+        };
+        button
             .selector(format!("shortcut-clear-{id}"))
             .tooltip(crate::workspace::tooltip(label))
             .on_click(move |_: &ClickEvent, window, cx| {
@@ -457,26 +524,42 @@ fn command_row(
 
     let RowFocus {
         this: row_focus,
-        above,
-        below,
+        stops,
+        row: here,
+        ..
     } = focus;
+    let has_keys = !keys.is_empty();
     let on_keys = {
         let row_focus = row_focus.clone();
         cx.listener(move |this, event: &KeyDownEvent, window, cx| {
             let key = &event.keystroke;
-            // Only the row's own keys: a button in it has its own Enter.
+            // Only the row's own keys: a button in it has its own Enter and Space.
             if !row_focus.is_focused(window) || key.modifiers.modified() {
                 return;
             }
-            match key.key.as_str() {
-                "enter" => this.record_shortcut(id, cx),
-                "down" | "up" => {
-                    let to = if key.key == "down" { &below } else { &above };
-                    if let Some(to) = to {
-                        crate::keynav::focus(to, window, cx);
-                    }
+            let last = stops.len().saturating_sub(1);
+            let to = match key.key.as_str() {
+                "enter" | "space" => {
+                    this.record_shortcut(id, cx);
+                    None
                 }
+                // The row's keys go; the keyboard stays on it.
+                "delete" => {
+                    if has_keys {
+                        SettingsPanel::clear_shortcut(id, cx);
+                    }
+                    None
+                }
+                "down" => Some((here + 1).min(last)),
+                "up" => Some(here.saturating_sub(1)),
+                "pagedown" => Some((here + PAGE_ROWS).min(last)),
+                "pageup" => Some(here.saturating_sub(PAGE_ROWS)),
+                "home" => Some(0),
+                "end" => Some(last),
                 _ => return,
+            };
+            if let Some(to) = to.and_then(|to| stops.get(to)) {
+                crate::keynav::focus(to, window, cx);
             }
             cx.stop_propagation();
         })

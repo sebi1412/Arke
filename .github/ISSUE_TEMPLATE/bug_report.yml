@@ -69,7 +69,7 @@ body:
     id: log
     attributes:
       label: Log / 日志
-      description: Filled in when you report from Arke (Settings › About › Report a problem), with names taken out. Otherwise the last lines of `%LOCALAPPDATA%\Arke\arke.log` (Windows) or `~/.local/state/arke/arke.log` (Linux); check them for names you'd rather not share. / 从 Arke 反馈时会自动填好；否则请贴 `%LOCALAPPDATA%\Arke\arke.log`（Windows）或 `~/.local/state/arke/arke.log`（Linux）的最后几行，贴之前检查有没有不想公开的名称。
+      description: Filled in when you report from Arke (Settings › About › Report a problem), with names taken out, but only with the most useful lines. The complete report is on your clipboard: press Ctrl+V in this box to replace them. If it is too long, drag the saved file in. Otherwise the last lines of `%LOCALAPPDATA%\Arke\arke.log` (Windows) or `~/.local/state/arke/arke.log` (Linux); check them for names you'd rather not share. / 从 Arke 反馈时会自动填好最有用的几行；完整内容在剪贴板里，在这个框里按 Ctrl+V 即可替换，太长的话把保存的文件拖进来。否则请贴 `%LOCALAPPDATA%\Arke\arke.log`（Windows）或 `~/.local/state/arke/arke.log`（Linux）的最后几行，贴之前检查有没有不想公开的名称。
       render: text
   - type: checkboxes
     id: searched

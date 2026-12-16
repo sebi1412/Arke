@@ -1,5 +1,5 @@
-//! The tab, sidebar and history menus as the user meets them: opened with a right click on what
-//! they belong to, then read and chosen from in the window they open in (`popup.rs`), as a
+//! The tab, sidebar, Home and history menus as the user meets them: opened with a right click on
+//! what they belong to, then read and chosen from in the window they open in (`popup.rs`), as a
 //! screen reader does.
 
 use gpui::{AccessibleAction, AnyWindowHandle, Modifiers, MouseButton, VisualTestContext};
@@ -32,16 +32,23 @@ pub(super) fn open_tab_menu(cx: &mut VisualTestContext, ix: usize) {
 fn menu_window(cx: &mut VisualTestContext) -> Option<VisualTestContext> {
     let (mut submenus, mut menus): (Vec<_>, Vec<_>) = menu_windows(cx)
         .into_iter()
-        .map(|mut menu| (menu.debug_bounds("sidebar-menu-item-0").is_none(), menu))
+        .map(|mut menu| (!is_first_level(&mut menu), menu))
         .partition(|(submenu, _)| *submenu);
     submenus.pop().or_else(|| menus.pop()).map(|(_, menu)| menu)
+}
+
+/// Whether `menu` is the window of a menu's first level: the window's small menus', or the menu of
+/// a place, which the file list's menu draws.
+fn is_first_level(menu: &mut VisualTestContext) -> bool {
+    menu.debug_bounds("sidebar-menu-item-0").is_some()
+        || menu.debug_bounds("context-menu-0").is_some()
 }
 
 /// The menu a submenu may be open beside.
 fn first_level(cx: &mut VisualTestContext) -> Option<VisualTestContext> {
     menu_windows(cx)
         .into_iter()
-        .find_map(|mut menu| menu.debug_bounds("sidebar-menu-item-0").map(|_| menu))
+        .find_map(|mut menu| is_first_level(&mut menu).then_some(menu))
 }
 
 /// The labels of the rows of the menu a submenu may be open beside, in order.

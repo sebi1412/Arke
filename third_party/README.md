@@ -645,6 +645,18 @@ except for:
   both. Not kept by `cargo xtask gpui-patches`: compare the copy with the crates.io package of
   the same version by hand.
 
+## nucleo-matcher 0.3.1
+
+The matcher of nucleo (MPL-2.0), unchanged except for:
+
+- `src/exact.rs` `Matcher::substring_match_non_ascii`: the search for a substring in a haystack
+  with a non-ASCII char stopped one place short, so a substring that ends the haystack was never
+  found: `.png` didn't match `4_🌷_x.png`, and `72_娜维娅！_x.png` was listed under "similar results"
+  (only the names with pinyin or ASCII readings were saved by their spellings). The last place the
+  substring can start is now searched too. Offer it upstream; drop this copy once a release has
+  it. Only `src`, `Cargo.toml`, `LICENSE` and `README.md` are kept. Not kept by
+  `cargo xtask gpui-patches`: compare the copy with the crates.io package by hand. (#1648)
+
 ## gpui-pre 0.3.14
 
 Zed's GPUI (Apache-2.0), unchanged except for:
@@ -688,6 +700,11 @@ Zed's GPUI (Apache-2.0), unchanged except for:
   long Arabic and a long Hebrew name in a medium icon's tile fill both lines, stay inside it,
   start on the first line and end with the ellipsis at the left). Worth offering upstream.
   (#277)
+- `src/text_system/line_wrapper.rs` `trim_before_affix` (used by `truncate_line` and
+  `truncate_wrapped_line`): a text cut at its end drops the spaces and punctuation before the
+  affix (`foo-bar` is not `foo-…`), but not when that is all that is left: `-Attack` cut right
+  after its dash is `-…`, not a lone `…`. Test: `a_name_cut_after_its_dash_keeps_the_dash`
+  (arke-app). Worth offering upstream. (#1345)
 - `Cargo.toml` `image` features: only `bmp`, `gif`, `jpeg`, `png`, `rayon`, `tiff` and `webp`.
   Upstream also enables `dds`, `exr`, `ff`, `hdr`, `ico`, `pnm`, `qoi` and `tga`, which compiled
   decoders (`exr` and `qoi` with their own crates) that Arke never reaches: its thumbnails,

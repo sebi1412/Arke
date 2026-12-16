@@ -187,6 +187,27 @@ pub fn label_window(window: WindowRef, id: &str, exe: &Path) {
     }
 }
 
+/// Gives the notification area icon's window `hwnd` the ID Arke's name: Windows says a notification
+/// is from the program with the ID, by its Start menu shortcut, and shows the ID itself where there
+/// is none, as for a portable copy ("Koimsurai.Arke.8a9d…"). Taken off by [`forget_window`]. UI
+/// thread.
+pub(crate) fn name_notifier(hwnd: isize) {
+    if LABELED.lock().contains(&hwnd) {
+        return;
+    }
+    let result = store_of(hwnd).and_then(|store| {
+        let value = crate::windows::jumplist::string_variant(DISPLAY_NAME)
+            .ok_or_else(|| windows::core::Error::from(E_OUTOFMEMORY))?;
+        let key = PKEY_AppUserModel_ID;
+        // SAFETY: a COM call on the window's store; key and value outlive it.
+        unsafe { store.SetValue(&raw const key, &raw const value) }
+    });
+    match result {
+        Ok(()) => LABELED.lock().push(hwnd),
+        Err(err) => log::info!("notifications go by Arke's AppUserModelID: {err}"),
+    }
+}
+
 /// Takes the properties [`label_window`] set off the window `hwnd` as it is destroyed (GPUI's
 /// `WM_DESTROY` handler): Windows keeps them otherwise. Any other window is left alone.
 pub fn forget_window(hwnd: isize) {

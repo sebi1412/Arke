@@ -313,6 +313,8 @@ pub(super) const fn hresult_of(err: &RemoteError) -> HRESULT {
         RemoteError::Denied
         | RemoteError::Locked
         | RemoteError::NeedsLogin
+        | RemoteError::NoAgentKey
+        | RemoteError::AgentRefused
         | RemoteError::LoginFailed => STG_E_ACCESSDENIED,
         _ => STG_E_READFAULT,
     }

@@ -35,6 +35,7 @@ used. Feedback in [issues](https://github.com/Koimsurai/Arke/issues) is welcome.
 - Tabs you can pin, name or save as workspaces, in the sidebar, on top or in the title bar.
   Middle-click or Ctrl+click a folder in the sidebar, on Home or in the address bar to open it in a
   new tab (Ctrl+double-click in the file list); Ctrl+middle-click opens it and switches to it.
+  The menu of several selected folders opens each in a tab or a window of its own, up to 8.
 - Split a tab into two panes with one shared preview, synchronized browsing and folder compare. Each
   pane has its own row with Up, its path and its view buttons, so each side keeps its own filter.
 - Drag a tab out to give it a window of its own, or drop files on a tab to copy or move them into
@@ -44,7 +45,9 @@ used. Feedback in [issues](https://github.com/Koimsurai/Arke/issues) is welcome.
   and a file from its menu (a row of the list that opens it).
   Drag them to reorder or out to remove them, and rename them without renaming the folder.
   Folders pinned to Quick Access in File Explorer show up in the list too. Their menus (and the
-  drives' and places') open a folder in a tab, a window or a split pane.
+  drives' and places') open a folder in a tab, a window or a split pane, and
+  paste into it. A folder of the tree is cut, renamed and deleted from its menu too, as in the file
+  list.
 - A Home page with your favorites, recent files, drives and network locations, each with its own
   right-click menu (drives get eject, Format, Disk Cleanup and Properties).
 - Spring-loaded folders, and a shelf for collecting files from different folders.
@@ -163,12 +166,14 @@ used. Feedback in [issues](https://github.com/Koimsurai/Arke/issues) is welcome.
   selection, search the whole computer and open folders through one JSON interface
   ([integration](integration.md)).
 - Updates download quietly in the background and install the next time Arke restarts, never while
-  files are being copied and never over a metered connection.
+  files are being copied and never over a metered connection. One that can't be installed leaves the
+  version you have in place.
 - Quiet when idle: nothing on screen changing means nothing redrawn, minimized included. Folder sizes,
   indexing and the search service run at low priority in Windows' efficiency mode, and with only the
   tray icon left Arke frees its caches.
 - File operations show their progress on Arke's taskbar button, yellow while one waits for your
-  answer.
+  answer. One that took more than 10 seconds ends with a Windows notification while you are in
+  another program.
 - Taskbar jump list, safe USB eject, system tray, settings backup. x64 and ARM64 builds, both tested
   on real hardware.
 

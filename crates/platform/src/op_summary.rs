@@ -207,11 +207,15 @@ enum Cause {
 
 impl Cause {
     fn of(failure: &ItemFailure) -> Self {
-        match failure.code {
+        Self::new(failure.code, failure.reason)
+    }
+
+    fn new(code: Option<u32>, reason: FailReason) -> Self {
+        match code {
             Some(code) if code & 0xFFFF_0000 == 0x8007_0000 => Self::Win32(code & 0xFFFF),
             Some(code) if code <= 0xFFFF => Self::Win32(code),
             Some(code) => Self::Hresult(code),
-            None => Self::Reason(failure.reason),
+            None => Self::Reason(reason),
         }
     }
 
@@ -331,6 +335,126 @@ fn group(failed: &[ItemFailure], lookup: &mut impl FnMut(&Path) -> Vec<Holder>) 
         }
     }
     groups
+}
+
+/// What kind of place a path is in. The log says this and never the path's names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PathKind {
+    /// A drive inside the PC.
+    Local,
+    /// A removable drive (a USB stick, a card).
+    Removable,
+    /// A network share mapped to a drive letter.
+    Mapped,
+    /// A `\\server\share` path.
+    Unc,
+    /// A server reached by Arke itself (SFTP, WebDAV).
+    Remote,
+    /// A phone or other portable device.
+    Phone,
+    /// A disc drive.
+    Disc,
+    /// Anything else, or not told.
+    Unknown,
+}
+
+impl PathKind {
+    /// How the log words it.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Local => "local drive",
+            Self::Removable => "removable drive",
+            Self::Mapped => "mapped drive",
+            Self::Unc => "UNC path",
+            Self::Remote => "remote server",
+            Self::Phone => "phone",
+            Self::Disc => "disc drive",
+            Self::Unknown => "unknown place",
+        }
+    }
+}
+
+/// `GetDriveTypeW`'s numbers for a drive letter: the ones [`path_kind`] tells apart.
+const DRIVE_REMOVABLE: u32 = 2;
+const DRIVE_FIXED: u32 = 3;
+const DRIVE_REMOTE: u32 = 4;
+const DRIVE_CDROM: u32 = 5;
+const DRIVE_RAMDISK: u32 = 6;
+
+/// The kind of place `path` is in. `drive_type` says what a drive letter is (`GetDriveTypeW`'s
+/// number for it; it is asked once, for a path with a drive letter). Text only otherwise: no
+/// network, no disc is touched.
+pub fn path_kind(path: &Path, drive_type: impl FnOnce(char) -> u32) -> PathKind {
+    let text = path.to_string_lossy();
+    if arke_core::remote::is_remote(path) {
+        let phone = text
+            .get(..4)
+            .is_some_and(|s| s.eq_ignore_ascii_case("mtp:"));
+        return if phone {
+            PathKind::Phone
+        } else {
+            PathKind::Remote
+        };
+    }
+    let text = text.replace('/', "\\");
+    if text.starts_with(r"\\?\UNC\") {
+        return PathKind::Unc;
+    }
+    let local = text.strip_prefix(r"\\?\").unwrap_or(&text);
+    if local.starts_with(r"\\") {
+        // `\\.\` and `\\?\` are device names, not servers.
+        return if local.starts_with(r"\\.\") || local.starts_with(r"\\?\") {
+            PathKind::Unknown
+        } else {
+            PathKind::Unc
+        };
+    }
+    let mut chars = local.chars();
+    match (chars.next(), chars.next()) {
+        (Some(letter), Some(':')) if letter.is_ascii_alphabetic() => {
+            match drive_type(letter.to_ascii_uppercase()) {
+                DRIVE_FIXED | DRIVE_RAMDISK => PathKind::Local,
+                DRIVE_REMOVABLE => PathKind::Removable,
+                DRIVE_REMOTE => PathKind::Mapped,
+                DRIVE_CDROM => PathKind::Disc,
+                _ => PathKind::Unknown,
+            }
+        }
+        _ => PathKind::Unknown,
+    }
+}
+
+/// The one line a failed operation leaves in the log (at WARN): the operation (`verb`), each
+/// cause with how many items it failed, the error code and what it means where there is one, and
+/// the kind of place; then which paths ran it (`ran`, [`OpLog::paths`]). No name of anything on
+/// the user's disks. `causes` has one entry per item: the system's code (or none), the reason
+/// and the kind of place of the item.
+pub fn failure_line(
+    verb: &str,
+    causes: &[(Option<u32>, FailReason, PathKind)],
+    ran: &[&str],
+) -> String {
+    let mut groups: Vec<(Cause, PathKind, usize)> = Vec::new();
+    for &(code, reason, kind) in causes {
+        let cause = Cause::new(code, reason);
+        match groups
+            .iter_mut()
+            .find(|(c, k, _)| *c == cause && *k == kind)
+        {
+            Some(group) => group.2 += 1,
+            None => groups.push((cause, kind, 1)),
+        }
+    }
+    let groups: Vec<String> = groups
+        .iter()
+        .map(|(cause, kind, count)| format!("{count}x {} on {}", cause.name(), kind.name()))
+        .collect();
+    let mut line = format!("{verb} failed: {}", groups.join(", "));
+    if !ran.is_empty() {
+        // Writing to a String can't fail.
+        let _ = std::fmt::Write::write_fmt(&mut line, format_args!("; via {}", ran.join(" + ")));
+    }
+    line
 }
 
 /// `n` of `what`, as "1 item" or "3 items".
@@ -544,6 +668,50 @@ mod tests {
         assert!(
             line.ends_with("2 failed: 1x 5 access denied (a), 1x error 87 (b)"),
             "{line}"
+        );
+    }
+
+    #[test]
+    fn a_place_is_told_by_its_kind_not_its_names() {
+        let drive = |letter: char| match letter {
+            'C' => DRIVE_FIXED,
+            'E' => DRIVE_REMOVABLE,
+            'Z' => DRIVE_REMOTE,
+            'G' => DRIVE_CDROM,
+            _ => 0,
+        };
+        let kind = |path: &str| path_kind(Path::new(path), drive);
+        assert_eq!(kind(r"C:\a\b"), PathKind::Local);
+        assert_eq!(kind(r"c:/a/b"), PathKind::Local);
+        assert_eq!(kind(r"\\?\E:\a"), PathKind::Removable);
+        assert_eq!(kind(r"Z:\"), PathKind::Mapped);
+        assert_eq!(kind(r"G:\x.iso"), PathKind::Disc);
+        assert_eq!(kind(r"Q:\x"), PathKind::Unknown);
+        assert_eq!(kind(r"\\nas\share\a"), PathKind::Unc);
+        assert_eq!(kind(r"\\?\UNC\nas\share"), PathKind::Unc);
+        assert_eq!(kind(r"\\.\PhysicalDrive0"), PathKind::Unknown);
+        assert_eq!(kind("sftp://me@host/home"), PathKind::Remote);
+        assert_eq!(kind("mtp://pixel-7/Internal/DCIM"), PathKind::Phone);
+        assert_eq!(kind("relative"), PathKind::Unknown);
+    }
+
+    #[test]
+    fn a_failed_operation_is_one_line_of_causes_and_paths() {
+        use FailReason::{AccessDenied, InUse};
+        let causes = [
+            (Some(5), AccessDenied, PathKind::Local),
+            (Some(0x8007_0005), AccessDenied, PathKind::Local),
+            (Some(53), InUse, PathKind::Unc),
+            (None, AccessDenied, PathKind::Phone),
+        ];
+        assert_eq!(
+            failure_line("op.copy", &causes, &["fast copy", "copy engine"]),
+            "op.copy failed: 2x 5 access denied on local drive, 1x 53 network path lost on UNC \
+             path, 1x AccessDenied on phone; via fast copy + copy engine"
+        );
+        assert_eq!(
+            failure_line("op.rename", &causes[..1], &[]),
+            "op.rename failed: 1x 5 access denied on local drive"
         );
     }
 

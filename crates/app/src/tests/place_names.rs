@@ -150,10 +150,21 @@ fn rename(ws: &Entity<Workspace>, cx: &mut VisualTestContext, path: &str, row: &
     cx.run_until_parked();
 }
 
-/// Mapped drives and network places have "Rename" in their menu; local drives and folders don't.
+/// The rows of a tree folder's menu without its row of buttons, which is first or last with the
+/// way the menu opens.
+fn without_buttons(rows: &[String]) -> Vec<String> {
+    let buttons = ["menu.cut", "menu.copy", "menu.rename", "menu.delete"].map(|key| t!(key));
+    rows.iter()
+        .filter(|row| !buttons.iter().any(|button| button == *row))
+        .cloned()
+        .collect()
+}
+
+/// Mapped drives and network places have "Rename" in their menu, for the name Arke shows, and a
+/// folder of the tree for its own; a local drive doesn't.
 #[gpui::test]
 #[cfg_attr(not(windows), ignore = "Windows drive letters")]
-fn only_mapped_drives_and_network_places_can_be_renamed(cx: &mut TestAppContext) {
+fn a_local_drive_cannot_be_renamed(cx: &mut TestAppContext) {
     let (_ws, cx) = window(cx);
     let rename = t!("menu.rename").to_string();
     let has = |cx: &mut VisualTestContext, row: &str| row_menu(cx, row).contains(&rename);
@@ -162,7 +173,7 @@ fn only_mapped_drives_and_network_places_can_be_renamed(cx: &mut TestAppContext)
     assert!(has(cx, DRIVE_ROW), "mapped drive");
     assert!(has(cx, SHARE_ROW), "recent network place");
     assert!(!has(cx, "Local Disk (C:)"), "local drive");
-    assert!(!has(cx, "a"), "folder");
+    assert!(has(cx, "a"), "folder");
 }
 
 /// The box starts with the drive's own name (without its letter); the new name shows in the
@@ -479,7 +490,7 @@ fn windows_rows(cx: &mut VisualTestContext) -> Vec<String> {
 #[gpui::test]
 #[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn a_drives_more_options_opens_the_windows_menu(cx: &mut TestAppContext) {
-    let (ws, cx) = window(cx);
+    let (_ws, cx) = window(cx);
     open_drive_c(cx);
     let more = t!("menu.more_options").to_string();
     let drive = row_menu(cx, "Local Disk (C:)");
@@ -500,16 +511,11 @@ fn a_drives_more_options_opens_the_windows_menu(cx: &mut TestAppContext) {
 
     cx.simulate_keystrokes("left");
     cx.executor().advance_clock(Duration::from_millis(500));
-    assert_eq!(
-        side_menus::labels(cx),
-        Some(drive.clone()),
-        "back to the menu"
-    );
-    assert_eq!(
-        ws.update(cx, |ws, _| ws.menu_highlighted()),
-        Some(drive.len() - 1),
-        "on the row it came from"
-    );
+    assert_eq!(side_menus::labels(cx), Some(drive), "back to the menu");
+    let on = screen::Screen::read(cx)
+        .focused()
+        .map(|n| n.label().to_owned());
+    assert_eq!(on.as_ref(), Some(&more), "on the row it came from");
     cx.simulate_keystrokes("right");
     assert_eq!(windows_rows(cx), rows, "and in again");
     cx.simulate_keystrokes("escape");
@@ -596,6 +602,53 @@ fn a_drive_menu_has_drive_things(cx: &mut TestAppContext) {
     assert!(!folder.contains(&format), "{folder:?}");
 }
 
+/// What can't be opened or started from a place's menu says so on the error toast, as from the
+/// file list's, instead of nothing happening. A file whose type opens with Arke isn't handed to
+/// the system, which would only start Arke with it again (#913).
+#[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
+fn a_place_says_what_could_not_be_opened(cx: &mut TestAppContext) {
+    let shell = Arc::new(FakeShell::default());
+    shell.refuse_programs.store(true, Ordering::Relaxed);
+    shell.arke_types.lock().push("txt".into());
+    let data = Place {
+        label: "Data (E:)".into(),
+        path: PathBuf::from(r"E:\"),
+        kind: PlaceKind::Drive {
+            remote: false,
+            space: None,
+        },
+    };
+    let (ws, cx) = window_on(cx, Arc::clone(&shell), vec![data]);
+    let view = ws.update(cx, |ws, _| ws.active_view().clone());
+    change(cx, |st| {
+        let file = PathBuf::from(r"C:\a\notes.txt");
+        st.favorites = Some(Vec::new());
+        st.pinned = vec![file.clone()];
+        st.favorite_files = vec![file];
+    });
+    refresh(cx);
+    for (place, row) in [
+        ("pin-row-0", "menu.open"),
+        ("sidebar Data (E:)", "menu.open_terminal"),
+        ("sidebar Data (E:)", "menu.open_in_explorer"),
+        ("sidebar Data (E:)", "menu.format_drive"),
+        ("sidebar Data (E:)", "menu.disk_cleanup"),
+    ] {
+        open_menu(cx, place);
+        side_menus::pick(cx, &t!(row));
+        wait_until(cx, &view, &format!("{row} says it failed"), |v| {
+            v.error.is_some()
+        });
+        view.update(cx, |v, cx| {
+            v.error = None;
+            cx.notify();
+        });
+        refresh(cx);
+    }
+    assert!(shell.opened.lock().is_empty(), "handed to the system");
+}
+
 /// A folder of the tree ends with "More options" too, as a drive does, with Windows' items for that
 /// folder, with no need to open its parent first; a row picked there runs for it, and both menus
 /// close.
@@ -607,7 +660,7 @@ fn a_tree_folders_more_options_opens_the_windows_menu(cx: &mut TestAppContext) {
     open_drive_c(cx);
     let more = t!("menu.more_options").to_string();
     let folder = row_menu(cx, "a");
-    assert_eq!(folder.last(), Some(&more), "{folder:?}");
+    assert_eq!(without_buttons(&folder).last(), Some(&more), "{folder:?}");
     side_menus::pick(cx, &more);
     let rows = windows_rows(cx);
     let zip = "Compress with 7-Zip";
@@ -620,6 +673,137 @@ fn a_tree_folders_more_options_opens_the_windows_menu(cx: &mut TestAppContext) {
     cx.executor().advance_clock(Duration::from_millis(500));
     refresh(cx);
     assert_eq!(side_menus::labels(cx), None, "both closed");
+}
+
+/// What the open menu shows once Windows' menu is in, waiting for it.
+fn whole_rows(cx: &mut VisualTestContext) -> Vec<String> {
+    let reading = t!("menu.reading_others").to_string();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        cx.executor().advance_clock(Duration::from_millis(500));
+        refresh(cx);
+        let rows = side_menus::labels(cx).expect("the menu is open");
+        if !rows.contains(&reading) && rows.iter().any(|r| r == "Compress with 7-Zip") {
+            return rows;
+        }
+        assert!(Instant::now() < deadline, "never read: {rows:?}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// With Settings › Context menu set to show the items of "More options" in the menu itself, a
+/// folder's menu in the sidebar has them too (#885, #1538): after its own rows, with none that
+/// repeat them, and no "More options". Its own rows still run, and so do Windows' items, for that
+/// folder.
+#[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
+fn a_folders_menu_has_the_windows_items_in_it(cx: &mut TestAppContext) {
+    let shell = Arc::new(FakeShell::default());
+    // Windows Terminal's own "Open in Terminal", read on its own as a packaged command: the menu
+    // has Arke's.
+    let terminal = "{9F156763-7844-4DC4-B2B1-901F640F5155}";
+    // (The fake shell says every item's kind is `.txt`.)
+    *shell.packaged_types.lock() = vec![(terminal.into(), vec![".txt".into()])];
+    shell.extensions.lock().push((
+        crate::shell::MenuHandler::command(terminal),
+        vec![crate::shell::ShellMenuEntry::Item {
+            access: None,
+            id: 1,
+            verb: Some(terminal.into()),
+            label: "Open in Terminal".into(),
+            enabled: true,
+            checked: false,
+            default: false,
+            icon: None,
+        }],
+    ));
+    let (ws, cx) = window_on(cx, Arc::clone(&shell), Vec::new());
+    open_drive_c(cx);
+    let own = row_menu(cx, "a");
+    cx.simulate_keystrokes("escape");
+    refresh(cx);
+    change(cx, |st| {
+        st.expand_more_options = true;
+        st.pin_hint_seen = true;
+    });
+    open_menu(cx, "sidebar a");
+    whole_rows(cx);
+    let view = ws.update(cx, |ws, _| ws.active_view().clone());
+    wait_until(cx, &view, "the packaged command read", |v| {
+        v.context_menu
+            .open
+            .as_ref()
+            .is_some_and(|m| m.parts_read() == 1)
+    });
+    refresh(cx);
+    let rows = side_menus::labels(cx).expect("the menu is open");
+    let more = t!("menu.more_options").to_string();
+    assert!(!rows.contains(&more), "{rows:?}");
+    let mut own = without_buttons(&own);
+    own.retain(|row| *row != more);
+    assert_eq!(
+        without_buttons(&rows)[..own.len()],
+        own,
+        "its own rows first"
+    );
+    assert_eq!(
+        shell.system_menus.lock().last(),
+        Some(&vec![PathBuf::from(r"C:\a")])
+    );
+    for key in [
+        "menu.copy_path",
+        "menu.properties",
+        "menu.open",
+        "menu.open_terminal",
+    ] {
+        let label = t!(key).to_string();
+        let times = rows.iter().filter(|r| **r == label).count();
+        assert!(times <= 1, "{key} once at most: {rows:?}");
+    }
+
+    // An own row runs as from the window's menu.
+    *shell.clipboard_text.lock() = None;
+    side_menus::pick(cx, &t!("menu.copy_path"));
+    wait_shell("copy path", || shell.clipboard_text.lock().is_some());
+    assert_eq!(shell.clipboard_text.lock().as_deref(), Some(r#""C:\a""#));
+    refresh(cx);
+    assert_eq!(side_menus::labels(cx), None, "closed");
+
+    // And a Windows item runs for the folder.
+    open_menu(cx, "sidebar a");
+    whole_rows(cx);
+    side_menus::pick(cx, "Compress with 7-Zip");
+    cx.executor().advance_clock(Duration::from_millis(500));
+    refresh(cx);
+    assert_eq!(side_menus::labels(cx), None, "closed");
+}
+
+/// Shift held asks for the items in the menu itself, with the setting off, as in the file list
+/// (#885).
+#[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
+fn shift_shows_a_folders_windows_items_in_its_menu(cx: &mut TestAppContext) {
+    let (_ws, cx) = window(cx);
+    open_drive_c(cx);
+    refresh(cx);
+    let at = cx.debug_bounds("sidebar a").expect("drawn").center();
+    cx.simulate_mouse_down(at, gpui::MouseButton::Right, gpui::Modifiers::shift());
+    cx.simulate_mouse_up(at, gpui::MouseButton::Right, gpui::Modifiers::shift());
+    cx.simulate_modifiers_change(gpui::Modifiers::none());
+    cx.run_until_parked();
+    let rows = whole_rows(cx);
+    assert!(
+        !rows.contains(&t!("menu.more_options").to_string()),
+        "{rows:?}"
+    );
+    cx.simulate_keystrokes("escape");
+    refresh(cx);
+    let rows = row_menu(cx, "a");
+    assert_eq!(
+        without_buttons(&rows).last(),
+        Some(&t!("menu.more_options").to_string()),
+        "without Shift, as before: {rows:?}"
+    );
 }
 
 /// The user's folder under This PC has the Windows menu too, as drives and the folders in the

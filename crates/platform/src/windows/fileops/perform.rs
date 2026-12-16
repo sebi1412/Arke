@@ -8,7 +8,7 @@ use std::sync::Arc;
 use windows::Win32::Foundation::ERROR_CANCELLED;
 
 use super::engine::{Elevated, EngineUndo, perform_recorded};
-use super::{Com, HIDE_PROGRESS, run_on_sta};
+use super::{Com, HIDE_PROGRESS, WINDOWS_ASKS, run_on_sta};
 use crate::error::PlatformError;
 use crate::types::WindowRef;
 use crate::types::{FileOp, ItemFailure, Landing, OpOutcome, Placed, PutBack, SettledOp, Undo};
@@ -148,13 +148,14 @@ fn tracked(
     // are and are reported, so Arke asks about deleting them permanently instead of Windows.
     let mut fast = Vec::new();
     let mut too_big = Vec::new();
+    let mut unsure = false;
     let rest;
     let op = match op {
         FileOp::Delete {
             paths,
             recycle: true,
         } => {
-            use fast_recycle::Outcome;
+            use fast_recycle::{Fit, Outcome};
             let mut left = Vec::new();
             let mut batch = fast_recycle::Batch::tracked(progress);
             let mut limits = fast_recycle::Limits::default();
@@ -168,7 +169,7 @@ fn tracked(
                     break;
                 }
                 let began = std::time::Instant::now();
-                let measured = match batch.as_mut().map(|b| b.recycle(path)) {
+                let size = match batch.as_mut().map(|b| b.recycle(path)) {
                     Some(Outcome::Recycled(now)) => {
                         // Counted, not logged: the summary reads the spread when it ends.
                         progress.log.files.record(began.elapsed());
@@ -182,8 +183,8 @@ fn tracked(
                         too_big.push(path.clone());
                         continue;
                     }
-                    Some(Outcome::Engine { measured }) => measured,
-                    None => false,
+                    Some(Outcome::Engine { size }) => size,
+                    None => None,
                 };
                 // Cancelled while the fast path waited for the bin to be counted (#1163): this
                 // item stays where it is too.
@@ -191,11 +192,20 @@ fn tracked(
                     cancelled = true;
                     break;
                 }
-                if !measured && limits.exceeds_bin(path) {
-                    too_big.push(path.clone());
-                } else {
-                    left.push(path.clone());
+                let moved = batch.as_ref().map_or(0, |b| b.moved_bytes(path));
+                match limits.take(path, size, moved) {
+                    Fit::TooBig => {
+                        too_big.push(path.clone());
+                        continue;
+                    }
+                    Fit::Bin(bytes) => {
+                        if let Some(batch) = &mut batch {
+                            batch.left_to_engine(path, bytes);
+                        }
+                    }
+                    Fit::Unsure => unsure = true,
                 }
+                left.push(path.clone());
             }
             if let Some(batch) = batch {
                 batch.finish();
@@ -220,8 +230,10 @@ fn tracked(
         other => other,
     };
     HIDE_PROGRESS.set(true);
+    WINDOWS_ASKS.set(unsure);
     let (result, undo) =
         perform_recorded(op, owner, false, Some(Arc::clone(progress)), None, false);
+    WINDOWS_ASKS.set(false);
     HIDE_PROGRESS.set(false);
     (with_too_big(result, too_big), with_fast(undo, fast))
 }
@@ -623,6 +635,7 @@ fn elevated(
 ) -> Result<OpOutcome, PlatformError> {
     let _watches = hold_watches(op);
     let mut too_big = Vec::new();
+    let mut unsure = false;
     let kept;
     let op = match &op.op {
         FileOp::Delete {
@@ -630,9 +643,18 @@ fn elevated(
             recycle: true,
         } => {
             let mut limits = fast_recycle::Limits::default();
-            let (big, rest): (Vec<PathBuf>, Vec<PathBuf>) =
-                paths.iter().cloned().partition(|p| limits.exceeds_bin(p));
-            too_big = big;
+            let mut rest = Vec::new();
+            for path in paths {
+                match limits.take(path, None, 0) {
+                    fast_recycle::Fit::TooBig => {
+                        too_big.push(path.clone());
+                        continue;
+                    }
+                    fast_recycle::Fit::Bin(_) => {}
+                    fast_recycle::Fit::Unsure => unsure = true,
+                }
+                rest.push(path.clone());
+            }
             if rest.is_empty() {
                 return with_too_big(Ok(OpOutcome::Done), too_big);
             }
@@ -678,6 +700,8 @@ fn elevated(
             remove_emptied(&op.emptied);
             result
         } else {
+            // This thread ends with the operation, and the setting with it.
+            WINDOWS_ASKS.set(unsure);
             perform_recorded(&op.op, owner, false, Some(progress), Some(op), true).0
         }
     })

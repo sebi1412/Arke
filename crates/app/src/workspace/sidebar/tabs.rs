@@ -67,11 +67,8 @@ impl Sidebar {
         stacked
     }
 
-    /// The vertical tabs as a stack: the tab shown as a card, the edges of the others under it,
-    /// and under them an arrow that lists them all. The wheel over the stack turns its cards, a
-    /// tab a notch, without switching: a click on the card switches to the tab it shows, and once
-    /// the pointer leaves the card shows the active tab again.
-    pub(super) fn render_tab_stack(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// What [`Self::render_tab_stack`] shows of the tabs: one, and the edges of the others.
+    fn tab_stack_front(&self, cx: &mut Context<Self>) -> Div {
         let tabs = &self.props.tabs;
         let count = tabs.rows.len();
         let peek = self
@@ -80,8 +77,24 @@ impl Sidebar {
             .filter(|&ix| ix < count && ix != tabs.active);
         self.tab_peek.set(peek);
         let shown = peek.unwrap_or(tabs.active);
+        self.tabs_glide
+            .rest(tabs.rows.get(tabs.active).map(|t| t.id).as_ref());
         let (turn, from_below) = self.tab_turn.get();
-        let card = div().relative().child(self.render_tab(shown, false, cx));
+        // The active tab is a card by its highlight; one turned to gets an outline.
+        let card = div()
+            .relative()
+            .flex_none()
+            .when(peek.is_some(), |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .rounded(theme::r_8())
+                        .border_1()
+                        .border_color(theme::line_strong()),
+                )
+            })
+            .child(self.render_tab(shown, false, cx));
         let card = if turn > 0 && crate::motion::enabled() {
             let dy = if from_below { 10. } else { -10. };
             gpui::AnimationExt::with_animation(
@@ -94,22 +107,46 @@ impl Sidebar {
         } else {
             card.into_any_element()
         };
-        let row_h = theme::h_row_side();
         // The tabs under the card: two edges, each a little narrower, showing below it as a stack
-        // seen from the front does.
-        let edge = |inset: Pixels, shows: Pixels| {
+        // seen from the front does. Only what shows is drawn: the surfaces let what is under them
+        // through, and the edges would cross the card's title (#1588). A split tab is taller and
+        // takes their place.
+        let edge = |inset: Pixels| {
             div()
-                .absolute()
-                .left(inset)
-                .right(inset)
-                .top(row_h - px(8.))
-                .h(px(8.) + shows)
-                .rounded(theme::r_8())
-                .border_1()
-                .border_t_0()
-                .border_color(theme::line_strong())
-                .bg(theme::wash())
+                .relative()
+                .flex_none()
+                .h(STACK_EDGES / 2.)
+                .overflow_hidden()
+                .child(
+                    div()
+                        .absolute()
+                        .left(inset)
+                        .right(inset)
+                        .bottom_0()
+                        .h(theme::r_8() * 2.)
+                        .rounded(theme::r_8())
+                        .border_1()
+                        .border_color(theme::line_strong())
+                        .bg(theme::wash()),
+                )
         };
+        let split = tabs.rows.get(shown).is_some_and(super::TabRow::is_split);
+        div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .h(theme::h_row_side() + STACK_EDGES)
+            .child(card)
+            .when(!split, |d| {
+                d.child(edge(theme::s_6())).child(edge(theme::s_12()))
+            })
+    }
+
+    /// The vertical tabs as a stack: the tab shown as a card, the edges of the others under it,
+    /// and under them an arrow that lists them all. The wheel over the stack turns its cards, a
+    /// tab a notch, without switching: a click on the card switches to the tab it shows, and once
+    /// the pointer leaves the card shows the active tab again.
+    pub(super) fn render_tab_stack(&self, cx: &mut Context<Self>) -> AnyElement {
         // Under the edges: a slim strip with an arrow that lists every tab.
         let more = div()
             .id("tab-stack-more")
@@ -164,15 +201,7 @@ impl Sidebar {
                 }
             }))
             .h(Workspace::tab_stack_height())
-            .child(
-                div()
-                    .relative()
-                    .flex_none()
-                    .h(row_h + STACK_EDGES)
-                    .child(edge(theme::s_12(), STACK_EDGES))
-                    .child(edge(theme::s_6(), STACK_EDGES / 2.))
-                    .child(card),
-            )
+            .child(self.tab_stack_front(cx))
             .child(more)
             .into_any_element()
     }
@@ -325,7 +354,10 @@ impl Sidebar {
                     .flex_1()
                     .min_w_0()
                     .h(theme::h_ctl_sm())
-                    .px(theme::s_6())
+                    // The tab's own 4 px and this 4 make the 8 a single tab's icon starts at, so the
+                    // folder icons of the two line up (#1504).
+                    .pl(theme::s_4())
+                    .pr(theme::s_6())
                     .flex()
                     .items_center()
                     .gap(theme::s_6())

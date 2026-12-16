@@ -10,7 +10,7 @@ use gpui::{Context, Pixels, Point, Window};
 use rust_i18n::t;
 
 use super::{
-    ContextMenu, MenuCommand, MenuEntry, MenuItem, ShellMenuEvent, error_line, next_request,
+    ContextMenu, MenuCommand, MenuEntry, MenuItem, ShellMenuEvent, error_line, item, next_request,
     placeholder,
 };
 use crate::explorer::{AppEvent, Explorer, spawn_thread};
@@ -35,6 +35,30 @@ impl ContextMenu {
         if self.pending.as_ref().is_some_and(|p| keys.contains(p)) {
             self.pending = None;
         }
+    }
+
+    /// The verb of the Windows command a row runs.
+    pub(super) fn verb_of(&self, command: MenuCommand) -> Option<&str> {
+        fn find(entries: &[MenuEntry], command: MenuCommand) -> Option<&str> {
+            entries.iter().find_map(|entry| match entry {
+                MenuEntry::Item(item) if item.command == command => item.verb.as_deref(),
+                MenuEntry::Submenu { children, .. } => find(children, command),
+                _ => None,
+            })
+        }
+        find(&self.entries, command).or_else(|| find(&self.source, command))
+    }
+
+    /// Arke's rows that Windows' rows may repeat: the menu's, and the ones it [covers] without
+    /// having them.
+    ///
+    /// [covers]: ContextMenu::covers
+    pub(super) fn ours(&self) -> std::borrow::Cow<'_, [MenuEntry]> {
+        if self.covers.is_empty() {
+            return std::borrow::Cow::Borrowed(&self.entries);
+        }
+        let covered = self.covers.iter().map(|&command| item("", None, command));
+        std::borrow::Cow::Owned(self.entries.iter().cloned().chain(covered).collect())
     }
 
     /// Puts the host's own "Send to" under "Show more options" in place of Windows', once both
@@ -262,8 +286,7 @@ impl ContextMenu {
     }
 
     pub(super) fn sync_pinned(&mut self, pinned: &[String]) {
-        // The sidebar's and Home's menus draw their own first level, with no pinned rows.
-        let Some(slot) = self.shell_slot.filter(|_| self.side.is_none()) else {
+        let Some(slot) = self.shell_slot else {
             return;
         };
         let start = slot - self.pinned_rows;
@@ -450,7 +473,7 @@ impl Explorer {
                 menu.whole_partial = shell_menu.partial;
                 let pinned = &SettingsStore::global(cx).read(cx).settings.menu_pinned;
                 let entries: Vec<MenuEntry> =
-                    without_duplicates(shell_menu.entries, &menu.entries, pinned)
+                    without_duplicates(shell_menu.entries, &menu.ours(), pinned)
                         .into_iter()
                         .map(|e| MenuEntry::from_shell_in(e, &[], None))
                         .collect();
@@ -581,6 +604,33 @@ impl Explorer {
             && let Some(request) = menu.whole_request
         {
             self.learn_pin_owners(menu, request, cx);
+        }
+        cx.notify();
+    }
+
+    /// "Share" of the Windows menu: the system's share panel over this window, and the menu's
+    /// `sessions` released, as its command isn't run there ([`SHARE_VERB`]).
+    ///
+    /// [`SHARE_VERB`]: crate::shell::SHARE_VERB
+    pub(super) fn share_files(
+        &mut self,
+        targets: &[(PathBuf, bool)],
+        sessions: impl Iterator<Item = u64>,
+        cx: &mut Context<Self>,
+    ) {
+        for session in sessions {
+            self.services.shell.release_shell_menu(session);
+        }
+        let files: Vec<PathBuf> = targets.iter().map(|(path, _)| path.clone()).collect();
+        let title = match files.as_slice() {
+            [file] => file
+                .file_name()
+                .map_or_default(|name| name.to_string_lossy().into_owned()),
+            files => t!("info.items_other", count = files.len()).into_owned(),
+        };
+        if let Err(e) = self.services.shell.share(files, &title, self.owner) {
+            let text = t!("error.system_menu_failed", error = e).into_owned();
+            let _ = self.events_tx.send(AppEvent::Notice(Err(text)));
         }
         cx.notify();
     }
@@ -1003,7 +1053,7 @@ impl ContextMenu {
             return;
         }
         let hint = self.pin_hint;
-        let covered = covered_verbs(&self.entries);
+        let covered = covered_verbs(&self.ours());
         let Some(children) = shell_rows_mut(
             self.expanded,
             self.shell_slot,

@@ -9,6 +9,7 @@ use gpui::{Bounds, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, Pixels,
 
 use super::*;
 use crate::settings::{Settings, SettingsStore, SidebarSection};
+use crate::theme::Density;
 
 fn p(name: &str) -> PathBuf {
     PathBuf::from(r"C:\w").join(name)
@@ -505,6 +506,36 @@ fn the_tabs_stack_when_the_sidebar_is_short(cx: &mut TestAppContext) {
     assert!(tab_shown(cx, 4));
 }
 
+/// The sidebar gets short (a smaller window, places that come in as Arke starts) while the active
+/// tab's highlight is on its way to a tab just switched to: on the stack's card it is there at
+/// once, or the card would have none from then on (#1588).
+#[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
+fn tabs_stacked_while_the_highlight_moves_keep_it(cx: &mut TestAppContext) {
+    let (ws, cx) = window(cx);
+    open_tabs(&ws, cx, 1);
+    let mut height = 900.;
+    while !drawn(cx, "tab-stack") {
+        height -= 20.;
+        assert!(height > 200., "the tabs stack before that");
+        cx.simulate_resize(gpui::size(px(1200.), px(height)));
+        refresh(cx);
+    }
+    cx.simulate_resize(gpui::size(px(1200.), px(900.)));
+    refresh(cx);
+    assert!(!drawn(cx, "tab-stack"));
+
+    crate::motion::force_for_test(true);
+    ws.update_in(cx, |ws, window, cx| ws.activate(0, window, cx));
+    cx.run_until_parked();
+    cx.simulate_resize(gpui::size(px(1200.), px(height)));
+    refresh(cx);
+    let glide = ws.update(cx, |ws, cx| ws.sidebar().read(cx).tab_glide());
+    crate::motion::force_for_test(false);
+    assert!(drawn(cx, "tab-stack"));
+    assert_eq!(glide, None, "the highlight is on the card");
+}
+
 fn right_click(cx: &mut VisualTestContext, at: gpui::Point<Pixels>) {
     cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
     cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::none());
@@ -779,6 +810,33 @@ fn the_recycle_bin_comes_back_from_the_sidebars_menu(cx: &mut TestAppContext) {
         "the favorites stay as they were"
     );
     assert!(drawn(cx, "recycle-drop"));
+}
+
+/// The Recycle Bin and the Shelf, as sections of their own, have their icon where the headings'
+/// are; under the favorites' list they line up with the folders' (#1028).
+#[gpui::test]
+fn the_recycle_bin_and_the_shelf_line_up_with_the_other_rows(cx: &mut TestAppContext) {
+    let (_ws, cx) = window(cx);
+    change(cx, |st| st.set_hidden(SidebarSection::Favorites, true));
+    for density in [Density::Compact, Density::Standard, Density::Comfortable] {
+        change(cx, move |st| st.density = density);
+        refresh(cx);
+        let heading = bounds(cx, "this-pc-header-icon").left();
+        assert_eq!(bounds(cx, "recycle-icon").left(), heading, "{density:?}");
+        assert_eq!(bounds(cx, "shelf-icon").left(), heading, "{density:?}");
+    }
+    let heading = bounds(cx, "this-pc-header-icon").left();
+
+    // Under a list of favorites they keep the room of a tree's chevron, as before.
+    change(cx, |st| {
+        st.set_hidden(SidebarSection::Favorites, false);
+        st.pinned = vec![std::path::PathBuf::from(r"C:\")];
+    });
+    refresh(cx);
+    assert!(
+        bounds(cx, "recycle-icon").left() > heading,
+        "under the list"
+    );
 }
 
 /// Network hides from its heading's menu and comes back from the sidebar's empty space (#387).

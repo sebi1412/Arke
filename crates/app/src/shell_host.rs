@@ -1596,7 +1596,8 @@ fn wait_for_whole(
 }
 
 /// A host's account of a whole menu it has been reading `secs`, at `phase`, with `modules` on its
-/// stack.
+/// stack. A problem report counts these lines and the libraries on their stacks
+/// (`report_page/diagnostics.rs`, `menu_trouble_line`): keep their wording.
 fn describe_stuck(secs: u64, phase: &str, modules: &[String]) -> String {
     let on_stack = if modules.is_empty() {
         String::new()
@@ -1757,6 +1758,7 @@ fn query_host(
                     next.learned.clone_from(&host.learned);
                 }
             }
+            // Counted by a problem report (see `describe_stuck`): keep its wording.
             log::warn!(
                 "menu host: no menu {} s after it got to it; stopped",
                 QUERY_TIMEOUT.as_secs()
@@ -2022,6 +2024,7 @@ fn invoke_once(
                     Err(NotRun::NeverBegan(ShellError::HostGone))
                 }
                 Some(status) => {
+                    // Counted by a problem report (see `describe_stuck`): keep its wording.
                     log::warn!("menu host: ended during a command, {status}");
                     Err(NotRun::Failed(ShellError::HostGone))
                 }

@@ -12,6 +12,11 @@
 //! - **Rebuild**: when too many changes arrive at once or watch events are lost (buffer overflow);
 //!   each one logs its [`Rebuild`] reason. Records already reflected in the new index are dropped
 //!   afterwards.
+//! - **Roots that can't be listed** (#1499): the others are indexed and saved without them. One
+//!   there is no permission for stays empty; one that is only away keeps what the index had of it
+//!   and is looked at again later. The saved index still names every root, so leaving one out
+//!   doesn't look like changed settings at the next start. When nothing could be listed, or a
+//!   build was let go, the next rebuilds wait, longer each time.
 //! - **Queries**: [`IndexService::search`] is fast but still belongs on a background thread. When a
 //!   query extends the previous one (`car` -> `carg`), only the previous matches are searched.
 //!
@@ -42,6 +47,7 @@ use crate::index::{BuildProgress, BuildRules, Index, Overlay, RootDrive, SKIPPED
 use crate::journal::{Cursor, Journal};
 use hot::HotFolders;
 pub use hot::RootStatus;
+use left_out::LeftOut;
 use search::Narrows;
 
 mod cache;
@@ -50,6 +56,7 @@ mod checkpoint;
 mod folders;
 mod hot;
 mod journal;
+mod left_out;
 mod rebuild;
 mod search;
 
@@ -113,11 +120,16 @@ const REFOLLOW_WAITS: &[Duration] = &[
 const REFOLLOW_WAITS: &[Duration] = &[Duration::from_millis(10), Duration::from_millis(20)];
 /// How often to check whether the index is stale while running.
 const REFRESH_CHECK: Duration = Duration::from_mins(10);
-/// A root that couldn't be listed (offline share) is tried again after this.
+/// A root that couldn't be listed (offline share) is tried again after this, then after twice as
+/// long each time it still can't be, up to [`ROOT_RETRY_MAX`].
 #[cfg(not(test))]
 const ROOT_RETRY: Duration = Duration::from_mins(10);
 #[cfg(test)]
 const ROOT_RETRY: Duration = Duration::from_millis(50);
+#[cfg(not(test))]
+const ROOT_RETRY_MAX: Duration = Duration::from_hours(1);
+#[cfg(test)]
+const ROOT_RETRY_MAX: Duration = Duration::from_secs(2);
 /// A build stopped at its memory budget (#1242) is tried again after this, with the current index
 /// serving meanwhile: memory may be freer then, and a build that keeps reaching it costs a few
 /// seconds an hour, not the system.
@@ -283,6 +295,8 @@ pub enum Rebuild {
     /// Started again with a saved index of a location without a journal: catch up on changes
     /// made meanwhile (an incremental rewalk, see [`IndexOptions::incremental`]).
     Resumed,
+    /// A root the index was built without can be listed now.
+    RootReadable,
 }
 
 impl std::fmt::Display for Rebuild {
@@ -300,6 +314,7 @@ impl std::fmt::Display for Rebuild {
             Self::LargeMoveIn(n) => write!(f, "moved-in folder with over {n} items"),
             Self::Requested => f.write_str("requested"),
             Self::Resumed => f.write_str("catching up on changes made while closed"),
+            Self::RootReadable => f.write_str("a drive left out before can be listed now"),
         }
     }
 }
@@ -351,6 +366,10 @@ struct Shared {
     /// A rebuild asked for while one was running, or held back on purpose (journal gaps coming
     /// back, lost watch events soon after a rebuild): started by the periodic check once due.
     scheduled: Mutex<Option<(Rebuild, Instant)>>,
+    /// Roots the last build couldn't list, and what waits because of them.
+    left_out: Mutex<LeftOut>,
+    /// A thread is looking whether the roots left out can be listed again.
+    looking: AtomicBool,
     /// When rebuilds for journal gaps started lately (to space repeats out).
     gap_rebuilds: Mutex<Vec<Instant>>,
     /// Reason of the last rebuild started.
@@ -501,6 +520,8 @@ impl IndexService {
             no_index: Mutex::new(Rebuild::NoIndex),
             deferred_reason: Mutex::new(None),
             scheduled: Mutex::new(None),
+            left_out: Mutex::new(LeftOut::default()),
+            looking: AtomicBool::new(false),
             gap_rebuilds: Mutex::new(Vec::new()),
             last_rebuild: Mutex::new(None),
             merging: AtomicBool::new(false),
@@ -546,9 +567,12 @@ impl IndexService {
                     (shared.on_change)();
                     return;
                 }
+                let back = shared.recall_left_out();
                 let resume = shared.choose_sources();
                 shared.watch_roots(&weak);
                 match resume {
+                    Start::Build(reason) => shared.build(reason),
+                    _ if back => shared.build(Rebuild::RootReadable),
                     // Journal available and the saved position still connects: replay changes from
                     // while we were closed, no rewalk.
                     Start::Resume(cursors) if !(shared.has_unjournaled() && shared.is_stale()) => {
@@ -557,7 +581,6 @@ impl IndexService {
                         (shared.on_change)();
                     }
                     Start::Resume(_) => shared.build(Rebuild::Stale),
-                    Start::Build(reason) => shared.build(reason),
                     Start::NoJournal if shared.is_stale() => shared.build(shared.stale_reason()),
                     // Cheap to rewalk (only changed folders): catch up on what changed while Arke
                     // was closed, so the index is current again.
@@ -596,6 +619,7 @@ impl IndexService {
                         shared.request_build(reason);
                     }
                     shared.start_scheduled();
+                    shared.look_if_due();
                     if since_check >= REFRESH_CHECK {
                         since_check = Duration::ZERO;
                         // No periodic rebuild needed if every root is journaled.

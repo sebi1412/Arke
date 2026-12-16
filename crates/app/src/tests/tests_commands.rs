@@ -147,6 +147,25 @@ fn every_command_is_named_in_every_language() {
     }
 }
 
+/// #1627: a web page's address in the "Go to folder" box opens in the browser too.
+#[gpui::test]
+fn a_web_address_in_the_palette_opens_in_the_browser(cx: &mut TestAppContext) {
+    let (ws, cx) = start(cx);
+    let tabs = ws.read_with(cx, |ws, _| ws.tab_views().count());
+    cx.simulate_keystrokes("ctrl-t");
+    cx.run_until_parked();
+    cx.simulate_input("https://example.com/a?b=1");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    let opened = cx.update(|_, cx| crate::workspace::update_page::opened_urls_for_test(cx));
+    assert_eq!(opened, ["https://example.com/a?b=1"]);
+    ws.read_with(cx, |ws, _| {
+        assert!(ws.palette.open.is_none());
+        assert_eq!(ws.tab_views().count(), tabs, "no tab for it");
+    });
+}
+
 #[gpui::test]
 fn ctrl_shift_p_searches_commands_and_enter_runs_one(cx: &mut TestAppContext) {
     let (ws, cx) = start(cx);
@@ -630,6 +649,82 @@ fn arrows_move_between_the_rows_and_enter_records(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(recording(cx), None);
     assert!(shortcuts(cx).is_empty());
+}
+
+/// #881: the commands are one Tab stop: Tab goes from the search box to one row, then to that
+/// row's own buttons and out of the list, never through the other rows. Home, End, Page Down and
+/// Space work in it, and Delete takes the row's keys away.
+#[gpui::test]
+fn the_shortcuts_list_is_one_tab_stop_and_has_its_keys(cx: &mut TestAppContext) {
+    let (_ws, cx) = start(cx);
+    open_shortcuts(cx, "tab");
+    let items = shortcut_items(cx).expect("the page is a list");
+    assert!(items.len() >= 3, "{items:?}");
+    let is_item = |cx: &mut VisualTestContext| {
+        read_focus(cx).is_some_and(|label| items.iter().any(|(_, l)| *l == label))
+    };
+
+    cx.simulate_keystrokes("tab");
+    cx.run_until_parked();
+    assert_eq!(
+        read_focus(cx),
+        Some(items[0].1.clone()),
+        "Tab enters the list on its first row"
+    );
+    for _ in 0..3 {
+        cx.simulate_keystrokes("tab");
+        cx.run_until_parked();
+        assert!(
+            !is_item(cx),
+            "Tab passes the other rows: {:?}",
+            read_focus(cx)
+        );
+    }
+
+    let last = items.len() - 1;
+    cx.simulate_a11y_action(items[0].0, gpui::AccessibleAction::Focus);
+    cx.run_until_parked();
+    cx.simulate_keystrokes("end");
+    cx.run_until_parked();
+    assert_eq!(read_focus(cx), Some(items[last].1.clone()), "End");
+    cx.simulate_keystrokes("home");
+    cx.run_until_parked();
+    assert_eq!(read_focus(cx), Some(items[0].1.clone()), "Home");
+    cx.simulate_keystrokes("pagedown");
+    cx.run_until_parked();
+    assert_eq!(
+        read_focus(cx),
+        Some(items[last.min(8)].1.clone()),
+        "Page Down"
+    );
+    cx.simulate_keystrokes("pageup");
+    cx.run_until_parked();
+    assert_eq!(read_focus(cx), Some(items[0].1.clone()), "Page Up");
+
+    // Space records, as Enter does.
+    cx.simulate_keystrokes("space");
+    cx.run_until_parked();
+    assert!(recording(cx).is_some(), "Space records the row's keys");
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+
+    // Delete takes the keys of the row the keyboard is on.
+    let none = t!("shortcuts.none").into_owned();
+    let (at, (_, label)) = items
+        .iter()
+        .enumerate()
+        .find(|(_, (_, l))| !l.ends_with(&none))
+        .expect("a command has keys");
+    cx.simulate_a11y_action(items[at].0, gpui::AccessibleAction::Focus);
+    cx.run_until_parked();
+    cx.simulate_keystrokes("delete");
+    cx.run_until_parked();
+    let name = label.split(", ").next().unwrap();
+    assert_eq!(
+        read_focus(cx),
+        Some(format!("{name}, {none}")),
+        "its keys are gone and the keyboard is still on it"
+    );
 }
 
 #[gpui::test]

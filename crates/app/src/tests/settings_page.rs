@@ -620,6 +620,45 @@ fn the_report_card_copies_the_support_address(cx: &mut TestAppContext) {
     );
 }
 
+/// Settings › About › Report a problem: "Copy report" of a long one puts no more on the clipboard
+/// than a GitHub issue takes, its newest log lines (#1584). The card shows all of it, as the saved
+/// file has.
+#[gpui::test]
+fn a_long_report_is_copied_as_far_as_it_fits(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    fs.insert_dir(r"C:\o", vec![file("a.txt", 1)]);
+    let shell = Arc::new(FakeShell::default());
+    let (_ws, cx) = setup_workspace_with(cx, fs, Arc::clone(&shell), r"C:\o");
+    cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(2400.)));
+    cx.dispatch_action(crate::workspace::OpenSettings);
+    cx.run_until_parked();
+    settings_category(cx, &t!("settings.about"));
+    let report_of = |lines: u32| {
+        let line = |i| format!("[12:00] 第 {i} 行記錄，一段文字\n");
+        let log: String = (0..lines).map(line).collect();
+        format!("## x\n\n## {}\n\n```\n{log}```\n", t!("report.log"))
+    };
+    let report = report_of(2000);
+    cx.update(|_, cx| Workspace::set_report_text_for_test(report.clone(), cx));
+    expand_card(cx, &t!("report.title"));
+    let copied = |cx: &mut VisualTestContext| {
+        *shell.clipboard_text.lock() = None;
+        let copy = cx.debug_bounds("report-copy").expect("Copy report");
+        cx.simulate_click(copy.center(), gpui::Modifiers::none());
+        wait_shell_in(cx, "the copy", || shell.clipboard_text.lock().is_some());
+        shell.clipboard_text.lock().clone().unwrap()
+    };
+    assert_eq!(copied(cx), report, "one that fits is copied whole");
+
+    cx.update(|_, cx| Workspace::set_report_text_for_test(report_of(9000), cx));
+    cx.run_until_parked();
+    let text = copied(cx);
+    assert!(text.chars().count() <= 55_000, "{}", text.chars().count());
+    assert!(text.starts_with("## x\n"));
+    assert!(text.contains("```\n…\n[12:00] 第 "));
+    assert!(text.ends_with("第 8999 行記錄，一段文字\n```\n"));
+}
+
 /// Settings › About › Report a problem: the wheel over the report text scrolls the text, not the
 /// page, until the text reaches its end; then the page takes over.
 #[gpui::test]

@@ -38,15 +38,15 @@ pub fn decode_text(
         return Some((utf8_prefix(rest), TextEncoding::Utf8));
     }
     if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
-        return Some((utf16(rest, true), TextEncoding::Utf16Le));
+        return Some((utf16_prefix(rest, true), TextEncoding::Utf16Le));
     }
     if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
-        return Some((utf16(rest, false), TextEncoding::Utf16Be));
+        return Some((utf16_prefix(rest, false), TextEncoding::Utf16Be));
     }
     // UTF-16 without BOM: mostly-ASCII text has a 0 in every other byte, always on the same side.
     if let Some(le) = utf16_without_bom(bytes) {
         return Some((
-            utf16(bytes, le),
+            utf16_prefix(bytes, le),
             if le {
                 TextEncoding::Utf16Le
             } else {
@@ -129,7 +129,24 @@ pub(crate) fn utf8_prefix(bytes: &[u8]) -> String {
 }
 
 pub(crate) fn utf16(bytes: &[u8], little_endian: bool) -> String {
-    let units: Vec<u16> = bytes
+    String::from_utf16_lossy(&utf16_units(bytes, little_endian))
+}
+
+/// [`utf16`] of data that was cut off at its end: a high surrogate left last is half a character
+/// and is dropped (as [`utf8_prefix`] drops a cut character), not shown as U+FFFD.
+pub(crate) fn utf16_prefix(bytes: &[u8], little_endian: bool) -> String {
+    let mut units = utf16_units(bytes, little_endian);
+    if units
+        .last()
+        .is_some_and(|unit| (0xD800..0xDC00).contains(unit))
+    {
+        units.pop();
+    }
+    String::from_utf16_lossy(&units)
+}
+
+fn utf16_units(bytes: &[u8], little_endian: bool) -> Vec<u16> {
+    bytes
         .as_chunks::<2>()
         .0
         .iter()
@@ -140,8 +157,7 @@ pub(crate) fn utf16(bytes: &[u8], little_endian: bool) -> String {
                 u16::from_be_bytes(pair)
             }
         })
-        .collect();
-    String::from_utf16_lossy(&units)
+        .collect()
 }
 
 /// Guesses BOM-less UTF-16: odd (LE) or even (BE) bytes are mostly 0 and the other side almost
@@ -194,6 +210,25 @@ mod tests {
             "fallback: system code page decoder"
         );
         assert_eq!(decode_route(b"abc", TextEncoding::Utf8), "valid UTF-8");
+    }
+
+    /// A head that ends inside an emoji drops it, as UTF-8 drops a cut character (#1573).
+    #[test]
+    fn a_utf16_head_cut_inside_a_pair_drops_the_half() {
+        let mut head = vec![0xFF, 0xFE];
+        head.extend(le("a\u{1F600}"));
+        head.truncate(6);
+        assert_eq!(
+            decode_text(&head, &fake_big5),
+            Some(("a".to_owned(), TextEncoding::Utf16Le))
+        );
+        let mut head = vec![0xFE, 0xFF];
+        head.extend("a\u{1F600}".encode_utf16().flat_map(u16::to_be_bytes));
+        head.truncate(6);
+        assert_eq!(
+            decode_text(&head, &fake_big5),
+            Some(("a".to_owned(), TextEncoding::Utf16Be))
+        );
     }
 
     #[test]

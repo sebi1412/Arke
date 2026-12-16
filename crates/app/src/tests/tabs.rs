@@ -1370,6 +1370,59 @@ fn touchpad_swipes_go_back_and_forward(cx: &mut TestAppContext) {
     assert_eq!(at(cx), Some(p(r"C:\b")), "the setting is off");
 }
 
+/// #1635: a precision touchpad's swipe comes through Direct Manipulation as pixels, between a
+/// start and an end: fingers right go back, left go forward, once per gesture. A short one
+/// doesn't count, nor one mostly down the list that drifts sideways.
+#[gpui::test]
+fn precision_touchpad_swipes_go_back_and_forward(cx: &mut TestAppContext) {
+    use gpui::{ScrollDelta, ScrollEvent, TouchPhase, point, px};
+    let fs = FakeFs::new();
+    for dir in [r"C:\a", r"C:\b"] {
+        fs.insert_many(dir, 1);
+    }
+    let (ws, cx) = setup_workspace(cx, fs, r"C:\a");
+    let view = ws.update(cx, |ws, _| ws.active_view().clone());
+    wait_until(cx, &view, "a", loaded(r"C:\a"));
+    view.update(cx, |e, cx| e.navigate(p(r"C:\b"), NavKind::New, cx));
+    wait_until(cx, &view, "b", loaded(r"C:\b"));
+    let at = |cx: &mut VisualTestContext| {
+        cx.run_until_parked();
+        view.update(cx, |e, _| e.display_path().map(Path::to_path_buf))
+    };
+    // One gesture: a start, `count` steps of (x, y) pixels, an end, as the ARM test machine's
+    // touchpad sends them (steps of 30 to 70 px).
+    let gesture = |cx: &mut VisualTestContext, x: f32, y: f32, count: usize| {
+        let event = |delta: (f32, f32), touch_phase| ScrollEvent {
+            position: point(px(400.), px(300.)),
+            delta: ScrollDelta::Pixels(point(px(delta.0), px(delta.1))),
+            touch_phase,
+            ..ScrollEvent::default()
+        };
+        cx.simulate_event(event((x, y), TouchPhase::Started));
+        for _ in 1..count {
+            cx.simulate_event(event((x, y), TouchPhase::Moved));
+        }
+        cx.simulate_event(event((0., 0.), TouchPhase::Ended));
+        cx.run_until_parked();
+    };
+    gesture(cx, 30., 0., 2);
+    assert_eq!(at(cx), Some(p(r"C:\b")), "a short swipe doesn't count");
+    gesture(cx, 45., 2., 8);
+    assert_eq!(
+        at(cx),
+        Some(p(r"C:\a")),
+        "fingers right: back, one step only"
+    );
+    gesture(cx, -45., -2., 8);
+    assert_eq!(at(cx), Some(p(r"C:\b")), "fingers left: forward");
+    gesture(cx, 20., 60., 10);
+    assert_eq!(
+        at(cx),
+        Some(p(r"C:\b")),
+        "scrolling down the list while drifting sideways"
+    );
+}
+
 /// Home where the tab starts, as when Arke takes File Explorer's Home over: nothing comes
 /// before it in the history.
 fn start_on_home(ws: &Entity<Workspace>, cx: &mut VisualTestContext) {
@@ -3703,6 +3756,79 @@ fn a_pinned_split_tab_keeps_both_sides(cx: &mut TestAppContext) {
     assert_eq!(tab_count(&ws, cx), 2);
     assert_eq!(at(&left, cx), Some(p(r"C:\l")));
     assert_eq!(at(&right, cx), Some(p(r"C:\r")));
+}
+
+/// A pinned tab split afterwards: the new side opens on the pinned folder and browses like any
+/// other, also to a folder another tab shows; the first side keeps the pinned folder. Pinned anew,
+/// both keep theirs (#1366).
+#[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
+fn the_side_a_pinned_tab_is_split_into_goes_anywhere(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    fs.insert_dir(r"C:\home", vec![dir("videos"), dir("downloads")]);
+    fs.insert_many(r"C:\home\videos", 1);
+    fs.insert_many(r"C:\home\downloads", 1);
+    let (ws, cx) = setup_workspace(cx, fs, r"C:\home\videos");
+    let left = ws.update(cx, |ws, _| ws.active_view().clone());
+    wait_until(cx, &left, "videos", loaded(r"C:\home\videos"));
+    open_tabs(&ws, cx, &[r"C:\home\downloads"]);
+    ws.update_in(cx, |ws, window, cx| {
+        ws.toggle_pin(0, cx);
+        ws.activate(0, window, cx);
+    });
+    cx.run_until_parked();
+    left.update(cx, |_, cx| cx.emit(ExplorerEvent::ToggleSplit));
+    cx.run_until_parked();
+    let right = ws.update(cx, |ws, _| ws.active_view().clone());
+    assert_ne!(left.entity_id(), right.entity_id());
+    wait_until(cx, &right, "split", loaded(r"C:\home\videos"));
+
+    // Step by step: up, then into a folder that the other tab shows.
+    cx.simulate_keystrokes("alt-up");
+    wait_until(cx, &right, "up in place", loaded(r"C:\home"));
+    right.update(cx, |e, cx| {
+        e.navigate(p(r"C:\home\downloads"), NavKind::New, cx);
+    });
+    wait_until(cx, &right, "in place", loaded(r"C:\home\downloads"));
+    assert!(right.update(cx, |e, _| e.can_go(true)), "and back");
+    // The sidebar opens in this side too.
+    favorite_tiles(cx, &[r"C:\home"]);
+    click_tile(cx, "home", gpui::Modifiers::none());
+    wait_until(cx, &right, "from the sidebar", loaded(r"C:\home"));
+    ws.update(cx, |ws, cx| {
+        assert_eq!(
+            all_pane_paths(ws, cx),
+            [
+                vec![p(r"C:\home\videos"), p(r"C:\home")],
+                vec![p(r"C:\home\downloads")]
+            ]
+        );
+        assert_eq!(ws.active, 0);
+    });
+    cx.dispatch_action(ToggleSyncBrowsing);
+    cx.run_until_parked();
+    assert_eq!(
+        ws.update(cx, |ws, cx| synced_tabs(ws, cx)),
+        [false, false],
+        "still no synchronized browsing in a pinned tab"
+    );
+
+    // The first side stays.
+    left.update(cx, |e, cx| e.navigate(p(r"C:\home"), NavKind::New, cx));
+    cx.run_until_parked();
+    assert_eq!(at(&left, cx), Some(p(r"C:\home\videos")));
+
+    // Unpinned and pinned again, the pin is for both as they are now.
+    ws.update(cx, |ws, cx| {
+        ws.toggle_pin(0, cx);
+        ws.toggle_pin(0, cx);
+    });
+    cx.run_until_parked();
+    right.update(cx, |e, cx| {
+        e.navigate(p(r"C:\home\videos"), NavKind::New, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(at(&right, cx), Some(p(r"C:\home")));
 }
 
 /// A pinned tab dragged into a split with another tab stays pinned, in its place: closing the

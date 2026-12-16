@@ -13,6 +13,8 @@ use windows::Win32::UI::Shell::{
 };
 use windows::core::{HRESULT, PCWSTR};
 
+use super::WINDOWS_ASKS;
+
 #[windows::core::implement(IFileOperationProgressSink)]
 pub(super) struct Recorder {
     pub(super) done: std::cell::RefCell<Vec<Done>>,
@@ -418,6 +420,15 @@ impl IFileOperationProgressSink_Impl for Recorder_Impl {
                         .is_some_and(|p| top.first_finish(&p))
                 {
                     self.tick();
+                    // Windows asked whether to, and the user agreed.
+                    if WINDOWS_ASKS.get()
+                        && now.is_none()
+                        && let Some(progress) = &self.progress
+                    {
+                        progress
+                            .deleted_for_good
+                            .store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
                 }
             }
             None => self.tick(),

@@ -28,15 +28,18 @@
 //! ([`pause_job`], the progress's `pause`): it then holds its items, but not its drives,
 //! so the large transfer behind it on the same drive may start; resumed, it goes on beside that
 //! one. A paused job isn't stuck: only a cancelled one that doesn't stop is let go ([`let_go`]).
+//!
+//! A rename doesn't enter the queue: it is done at once, or refused when it is of a folder a
+//! running copy or move is still filling ([`is_being_filled`]).
 
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use parking_lot::{Condvar, Mutex, MutexGuard};
 
-use crate::shell::{FileOp, OpProgress, Shell, Undo};
+use crate::shell::{FileOp, Landing, OpProgress, SettledOp, Shell, Undo};
 
 /// How often a waiting job checks for Cancel even without a wake-up.
 const POLL: Duration = Duration::from_millis(200);
@@ -244,6 +247,39 @@ pub(crate) fn transfer_is_small(fs: &dyn arke_core::Fs, sources: &[PathBuf]) -> 
     false
 }
 
+/// How much earlier than the job a folder may say it was made and still be the job's: a server's
+/// clock isn't this PC's.
+const CLOCKS_APART: Duration = Duration::from_secs(300);
+
+/// Where an item of a running copy or move lands ([`Turn::makes`]).
+enum Lands {
+    /// At this path ([`arke_core::path::key`]).
+    At(String),
+    /// Beside its source, under a name only the system knows ("a - Copy"): the source's key, and
+    /// since when the copy may have been made.
+    Beside(String, SystemTime),
+}
+
+impl Lands {
+    /// Whether the folder `key`, made at `created`, is where this item lands, holds it or is
+    /// inside it.
+    fn touches(&self, key: &str, created: Option<SystemTime>) -> bool {
+        use arke_core::path::key_within;
+        match self {
+            Self::At(target) => key_within(target, key) || key_within(key, target),
+            Self::Beside(source, since) => {
+                let holds_both = key != source && key_within(source, key);
+                // The name of the copy starts with the source's; an older folder that happens to
+                // be called so isn't it.
+                let copy = key
+                    .strip_prefix(source.as_str())
+                    .is_some_and(|rest| !rest.is_empty() && !rest.starts_with(['\\', '/']));
+                holds_both || (copy && created.is_none_or(|made| made >= *since))
+            }
+        }
+    }
+}
+
 struct Waiter {
     ticket: u64,
     claim: Claim,
@@ -260,6 +296,8 @@ struct Runner {
     at: usize,
     /// Paused on its card: it holds its items, not its drives.
     paused: bool,
+    /// Where the items it copies or moves land, once that is settled ([`Turn::makes`]).
+    lands: Vec<Lands>,
 }
 
 #[derive(Default)]
@@ -314,6 +352,37 @@ pub(crate) struct Queue {
 pub(crate) struct Turn<'a> {
     queue: &'a Queue,
     ticket: u64,
+}
+
+impl Turn<'_> {
+    /// The job is about to put the items of `settled` where they land. Until its turn ends, the
+    /// folders among them aren't renamed ([`Queue::fills`]), and jobs on an item that lands under
+    /// a name of its own ("a (2)"), which the claim couldn't know, wait as for the others.
+    pub(crate) fn makes(&self, settled: &SettledOp) {
+        use arke_core::path::key;
+        let now = SystemTime::now();
+        let since = now.checked_sub(CLOCKS_APART).unwrap_or(now);
+        let lands: Vec<Lands> = settled
+            .items
+            .iter()
+            .map(|item| match item.target() {
+                Some(target) => Lands::At(key(&target)),
+                None => Lands::Beside(key(&item.source), since),
+            })
+            .collect();
+        let renamed: Vec<String> = settled
+            .items
+            .iter()
+            .filter(|item| matches!(item.landing, Landing::Renamed(_)))
+            .filter_map(|item| Some(key(&item.target()?)))
+            .collect();
+        let mut state = self.queue.state.lock();
+        if let Some(me) = state.running.iter_mut().find(|r| r.ticket == self.ticket) {
+            me.lands = lands;
+            me.claim.paths.extend(renamed);
+        }
+        drop(state);
+    }
 }
 
 impl Drop for Turn<'_> {
@@ -375,6 +444,7 @@ impl Queue {
                     claim: me.claim,
                     at: address(progress),
                     paused: false,
+                    lands: Vec::new(),
                 });
                 drop(state);
                 progress.queued.store(false, Ordering::Relaxed);
@@ -463,6 +533,19 @@ impl Queue {
             self.changed.notify_all();
         }
     }
+
+    /// Whether the folder at `path`, made at `created` (`None`: not known, taken as just now), is
+    /// one a running copy or move puts items into: what it makes, a folder around that, or a
+    /// folder inside it.
+    fn fills(&self, path: &Path, created: Option<SystemTime>) -> bool {
+        let key = arke_core::path::key(path);
+        self.state
+            .lock()
+            .running
+            .iter()
+            .flat_map(|r| &r.lands)
+            .any(|lands| lands.touches(&key, created))
+    }
 }
 
 fn queue() -> &'static Queue {
@@ -478,6 +561,18 @@ pub(crate) fn enter(
     small: impl FnOnce() -> bool,
 ) -> Option<Turn<'static>> {
     queue().enter(claim, serialize, progress, small)
+}
+
+/// Whether `path` is a folder a copy or move running in any window is still putting items into.
+/// Renamed now, the system would make the rest under its old name, which leaves two folders with
+/// part of the items each. A file never is: the system keeps one it is writing from being
+/// renamed, and one it is done with may be. Background thread: looks at the item, though only
+/// when some job is at work there.
+pub(crate) fn is_being_filled(fs: &dyn arke_core::Fs, path: &Path) -> bool {
+    queue().fills(path, None)
+        && fs
+            .stat(path)
+            .is_ok_and(|item| item.is_dir_like() && queue().fills(path, item.created))
 }
 
 /// Holds (or releases) jobs that haven't started.
@@ -597,7 +692,74 @@ mod tests {
             claim,
             at: 0,
             paused: false,
+            lands: Vec::new(),
         }
+    }
+
+    /// The folders a running copy fills, and the ones around and inside them, are told from those
+    /// it has nothing to do with: also one kept beside an item of its name, and a copy beside its
+    /// source, which the system names.
+    #[test]
+    #[cfg_attr(not(windows), ignore = "written with Windows paths")]
+    fn a_running_copy_fills_the_folders_it_makes() {
+        use crate::shell::Placed;
+        let placed = |source: &str, folder: &str, landing: Landing| Placed {
+            source: PathBuf::from(source),
+            folder: PathBuf::from(folder),
+            landing,
+        };
+        let settled = SettledOp {
+            items: vec![
+                placed(r"C:\from\Photos", r"D:\all\to", Landing::Free),
+                placed(
+                    r"C:\from\Docs",
+                    r"D:\all\to",
+                    Landing::Renamed("Docs (2)".into()),
+                ),
+                placed(r"E:\x\Trip", r"E:\x", Landing::Duplicate),
+            ],
+            ..SettledOp::plain(FileOp::Copy {
+                sources: Vec::new(),
+                dest: PathBuf::from(r"D:\all\to"),
+            })
+        };
+        let queue = Queue::default();
+        let progress = OpProgress::default();
+        let turn = queue.enter(heavy(&["disk1"]), true, &progress, || false);
+        let turn = turn.expect("nothing to wait for");
+        let now = SystemTime::now();
+        let fills = |path: &str| queue.fills(Path::new(path), Some(now));
+        assert!(!fills(r"D:\all\to\Photos"), "nothing lands anywhere yet");
+        turn.makes(&settled);
+        for path in [
+            r"D:\all\to\Photos",
+            r"d:\ALL\to\photos\2026",
+            r"D:\all\to",
+            r"D:\all",
+            r"D:\all\to\Docs (2)",
+            r"E:\x\Trip - Copy",
+            r"E:\x\Trip - Copy\day 1",
+            r"E:\x",
+        ] {
+            assert!(fills(path), "{path}");
+        }
+        for path in [
+            r"C:\from\Photos",
+            r"D:\all\to\Photos 2025",
+            r"D:\all\to\Docs",
+            r"D:\all\other",
+            r"E:\x\Trip",
+            r"E:\x\Trip\day 1",
+        ] {
+            assert!(!fills(path), "{path}");
+        }
+        let long_ago = SystemTime::UNIX_EPOCH;
+        assert!(
+            !queue.fills(Path::new(r"E:\x\Trip 2025"), Some(long_ago)),
+            "there before the copy"
+        );
+        drop(turn);
+        assert!(!fills(r"D:\all\to\Photos"), "done");
     }
 
     #[test]

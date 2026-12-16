@@ -173,6 +173,14 @@ pub fn drives() -> Vec<DriveReport> {
         .collect()
 }
 
+/// What `GetDriveTypeW` says of drive `letter` (`DRIVE_FIXED` is 3, `DRIVE_REMOTE` 4...). Only what
+/// Windows has recorded, no network or disc is touched: also for the UI thread.
+pub fn drive_type_of(letter: char) -> u32 {
+    let root = wide(format!("{letter}:\\"));
+    // SAFETY: root is a NUL-terminated "X:\" wide string; reads the recorded drive type only.
+    unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) }
+}
+
 /// What the report says about drive `letter`.
 fn drive(letter: char, provider: Option<String>) -> DriveReport {
     let root_text = format!("{letter}:\\");

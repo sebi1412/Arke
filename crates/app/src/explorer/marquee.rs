@@ -77,6 +77,20 @@ impl Explorer {
         }
     }
 
+    /// A button drawn over the list's empty space (Retry on the error page, the buttons of an empty
+    /// state): its press is its own, not one on empty space. It starts no marquee and, with
+    /// "double-click empty space to go up" on, a quick second press on it is not a double click
+    /// there (#1675).
+    pub(super) fn own_press(
+        button: gpui::Stateful<gpui::Div>,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        button.on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _: &MouseDownEvent, _, _| this.press.row = true),
+        )
+    }
+
     /// Left press on the list. Items handle their own presses; empty space starts a marquee.
     pub(super) fn on_list_left_down(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
         if std::mem::take(&mut self.press.row) || !self.marquee_allowed() {

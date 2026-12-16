@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use arke_core::archive::{archive_kind, folder_name_for};
-use gpui::{Context, MouseDownEvent, Pixels, Point, Window, point};
+use gpui::{App, Context, MouseDownEvent, Pixels, Point, Window, point};
 use rust_i18n::t;
 
 use super::access::{Cues, add_rows, own_access};
@@ -264,10 +264,6 @@ impl Explorer {
 
     /// The menu for the selected items (or the folder background), with its Windows menu and
     /// pinned commands' sources asked for.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "the menu's steps in order: rows, the Windows menu's slot, its prefetch"
-    )]
     fn make_context_menu(
         &mut self,
         position: Point<Pixels>,
@@ -290,13 +286,6 @@ impl Explorer {
             .map(|e| t!("menu.undo_op", op = t!(e.verb)).into_owned());
         let redo = crate::explorer::RedoStack::last(cx)
             .map(|e| t!("menu.redo_op", op = t!(e.verb)).into_owned());
-        let (hidden, order) = {
-            let settings = &SettingsStore::global(cx).read(cx).settings;
-            (
-                settings.menu_hidden.clone(),
-                crate::menu_order::ranks(&settings.menu_order),
-            )
-        };
         let apps = open_with_list(&SettingsStore::global(cx).read(cx).settings);
         let cloud = self.cloud_state(&targets);
         // A single folder can be added to or removed from whole-PC search (network: add, local:
@@ -325,17 +314,7 @@ impl Explorer {
         if let Some(kept) = cloud {
             add_cloud_items(&mut entries, kept);
         }
-        // The order dragged to in Settings › Context menu (#263); the built-in one as built.
-        if let Some(ranks) = order {
-            entries =
-                crate::menu_order::arrange(entries, ranks, order_slot, || MenuEntry::Separator);
-        }
-        // Shift asks for the Windows menu (#885): "More options" stays even where it was hidden.
-        let hidden: Vec<String> = hidden
-            .into_iter()
-            .filter(|key| !extended || key.as_str() != "more_options")
-            .collect();
-        let entries = hide_entries(entries, &hidden);
+        let entries = as_set(entries, extended, cx);
         let on_server = targets.first().map_or_else(
             || self.on_remote(),
             |(p, _)| arke_core::remote::is_remote(p),
@@ -367,6 +346,14 @@ impl Explorer {
         menu.extended = extended;
         // A server's "New" has Arke's own rows only, and keeps them.
         menu.new_list = new_list.filter(|_| !on_server);
+        self.add_windows_menu(&mut menu, cx);
+        menu
+    }
+
+    /// Asks for the Windows menu of `menu`'s items, where it has "More options", and for its
+    /// pinned commands' sources: every menu of a folder or a file goes through here, the ones
+    /// outside the file list too (`side.rs`).
+    pub(super) fn add_windows_menu(&self, menu: &mut ContextMenu, cx: &mut Context<Self>) {
         menu.shell_slot = menu
             .entries
             .iter()
@@ -376,7 +363,7 @@ impl Explorer {
         // place until they are read. With Shift held it is always so, as File Explorer shows its
         // whole menu at once (#885).
         let expand = menu.shell_slot.is_some()
-            && (extended || {
+            && (menu.extended || {
                 let settings = &SettingsStore::global(cx).read(cx).settings;
                 settings.expand_more_options
             });
@@ -390,19 +377,18 @@ impl Explorer {
             menu.expand(rows, tip);
         }
         if menu.shell_slot.is_some() && (expand || self.services.shell.shell_menu_prefetch()) {
-            self.request_shell_menu(&mut menu);
+            self.request_shell_menu(menu);
             if let Some(request) = menu.shell_request {
-                self.request_menu_parts(&mut menu, request, cx);
+                self.request_menu_parts(menu, request, cx);
             }
             // Not asked for after all (nothing to ask about): no rows held.
             menu.refresh_inline();
         }
-        menu
     }
 
     /// `entries` without "More options" when the system can have nothing for it: on Linux, when
     /// no other file manager's actions that apply to `targets` (or the folder) are installed.
-    fn without_empty_more_options(
+    pub(super) fn without_empty_more_options(
         &self,
         mut entries: Vec<MenuEntry>,
         targets: &[(PathBuf, bool)],
@@ -502,7 +488,7 @@ impl Explorer {
     fn dual_toggle_items(&self) -> Vec<MenuEntry> {
         use MenuCommand as C;
         let mut items = vec![MenuEntry::Separator];
-        if !self.locked {
+        if self.pane.syncable {
             items.push(checked_item(
                 lab("sync", t!("compare.sync_tip")),
                 Some("Ctrl+Shift+S"),
@@ -545,7 +531,8 @@ impl Explorer {
     fn sort_submenu(&self) -> MenuEntry {
         use MenuCommand as C;
         let sort = self.sort;
-        let mut children: Vec<MenuEntry> = crate::explorer::sortopts::SORT_COLUMNS
+        let mut children: Vec<MenuEntry> = self
+            .sort_columns()
             .into_iter()
             .map(|column| {
                 checked_item(
@@ -589,8 +576,9 @@ impl Explorer {
             children,
             shell: false,
             lazy: None,
-            // No entry of its own in Settings › Context menu: it goes with View.
-            key: None,
+            // No entry of its own in Settings › Context menu: it is shown or hidden with View,
+            // whose switch covers "Sort by" (#1372).
+            key: Some("view"),
             pin: None,
         }
     }
@@ -610,18 +598,14 @@ impl Explorer {
             ),
             MenuEntry::Separator,
         ];
-        children.extend(
-            crate::explorer::sortopts::SORT_COLUMNS
-                .into_iter()
-                .map(|column| {
-                    checked_item(
-                        crate::explorer::sortopts::column_label(column),
-                        None,
-                        C::GroupBy(Some(column)),
-                        grouping.on && grouping.by == Some(column),
-                    )
-                }),
-        );
+        children.extend(self.sort_columns().into_iter().map(|column| {
+            checked_item(
+                crate::explorer::sortopts::column_label(column),
+                None,
+                C::GroupBy(Some(column)),
+                grouping.on && grouping.by == Some(column),
+            )
+        }));
         children.extend([
             MenuEntry::Separator,
             checked_item(
@@ -749,13 +733,17 @@ impl Explorer {
         // Inside this folder, as at the top of VS Code's explorer menu. A server's shares are
         // only listed, so nothing can be made in `\\server` itself.
         let new_in = single && *is_dir && arke_core::net::bare_server(path).is_none();
+        // One folder or several, without a file among them: what opens each on its own.
+        let all_folders = targets.iter().all(|(_, dir)| *dir);
         let mut entries = vec![item(lab("open", t!("menu.open")), Some("Enter"), C::Open)];
-        if single && *is_dir {
+        if all_folders {
             entries.push(item(
                 lab("open_tab", t!("menu.open_in_new_tab")),
                 Some("Ctrl+Enter"),
                 C::OpenInNewTab,
             ));
+        }
+        if single && *is_dir {
             entries.push(MenuEntry::Separator);
             if new_in {
                 entries.push(Self::new_submenu(vec![
@@ -878,12 +866,14 @@ impl Explorer {
             ));
         }
         entries.push(MenuEntry::Separator);
-        if single && *is_dir {
+        if all_folders {
             entries.push(item(
                 lab("new_window", t!("menu.open_new_window")),
                 None,
                 C::OpenInNewWindow,
             ));
+        }
+        if single && *is_dir {
             entries.push(item(t!("menu.open_in_split"), None, C::OpenInSplit));
         }
         // Into this folder, when the clipboard has something to paste (a format check only). It
@@ -1371,6 +1361,23 @@ pub(crate) fn remote_menu(entries: Vec<MenuEntry>) -> Vec<MenuEntry> {
     hide_entries(kept, &[])
 }
 
+/// `entries` as Settings › Context menu has them: in the order dragged to there (#263; as built
+/// while it is the built-in one), without the rows turned off. `extended`: Shift asks for the
+/// whole menu (#885), as File Explorer shows more with it, so what the settings turned off comes
+/// back, "More options" included.
+pub(super) fn as_set(entries: Vec<MenuEntry>, extended: bool, cx: &mut App) -> Vec<MenuEntry> {
+    let store = SettingsStore::global(cx);
+    let settings = &store.read(cx).settings;
+    let entries = match crate::menu_order::ranks(&settings.menu_order) {
+        Some(ranks) => {
+            crate::menu_order::arrange(entries, ranks, order_slot, || MenuEntry::Separator)
+        }
+        None => entries,
+    };
+    let hidden: &[String] = if extended { &[] } else { &settings.menu_hidden };
+    hide_entries(entries, hidden)
+}
+
 /// Removes entries disabled in settings, then tidies separators (none at the ends, no repeats).
 fn hide_entries(entries: Vec<MenuEntry>, hidden: &[String]) -> Vec<MenuEntry> {
     let mut out: Vec<MenuEntry> = Vec::with_capacity(entries.len());
@@ -1421,7 +1428,7 @@ fn add_cloud_items(entries: &mut Vec<MenuEntry>, kept: bool) {
     entries.splice(at..at, [keep, free, MenuEntry::Separator]);
 }
 
-fn more_options() -> MenuEntry {
+pub(super) fn more_options() -> MenuEntry {
     let label = t!("menu.more_options");
     let access = own_access("more", &label, None);
     MenuEntry::Submenu {

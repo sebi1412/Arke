@@ -71,6 +71,30 @@ remote.needs_login:
   fr: "Vous devez vous connecter à ce serveur"
   ko: "이 서버에 로그인해야 합니다"
   th: "คุณต้องลงชื่อเข้าใช้เซิร์ฟเวอร์นี้"
+remote.no_agent_key:
+  en: No SSH agent key is available. Start your SSH agent and add a key, enter a password, or choose a key file
+  zh-TW: 沒有可用的 SSH 代理程式金鑰。請啟動 SSH 代理程式並加入金鑰、輸入密碼，或選擇金鑰檔
+  zh-CN: 没有可用的 SSH 代理密钥。请启动 SSH 代理并添加密钥、输入密码，或选择密钥文件
+  de: "Kein SSH-Agent-Schlüssel verfügbar. Starten Sie Ihren SSH-Agent und fügen Sie einen Schlüssel hinzu, geben Sie ein Kennwort ein oder wählen Sie eine Schlüsseldatei"
+  es: "No hay ninguna clave del agente SSH disponible. Inicie su agente SSH y añada una clave, escriba una contraseña o elija un archivo de clave"
+  pt-BR: "Nenhuma chave do agente SSH está disponível. Inicie seu agente SSH e adicione uma chave, digite uma senha ou escolha um arquivo de chave"
+  ja: SSH エージェントの鍵がありません。SSH エージェントを起動して鍵を追加するか、パスワードを入力するか、鍵ファイルを選んでください
+  ru: "Нет доступного ключа агента SSH. Запустите агент SSH и добавьте ключ, введите пароль или выберите файл ключа"
+  fr: "Aucune clé de l'agent SSH n'est disponible. Démarrez votre agent SSH et ajoutez une clé, saisissez un mot de passe ou choisissez un fichier de clé"
+  ko: "사용할 수 있는 SSH 에이전트 키가 없습니다. SSH 에이전트를 시작해 키를 추가하거나, 암호를 입력하거나, 키 파일을 선택하세요"
+  th: "ไม่มีคีย์ของ SSH agent ที่ใช้ได้ เริ่ม SSH agent แล้วเพิ่มคีย์ ป้อนรหัสผ่าน หรือเลือกไฟล์คีย์"
+remote.agent_refused:
+  en: The server accepted none of your SSH agent's keys. Enter a password or choose a key file
+  zh-TW: 伺服器不接受 SSH 代理程式中的任何金鑰。請輸入密碼或選擇金鑰檔
+  zh-CN: 服务器不接受 SSH 代理中的任何密钥。请输入密码或选择密钥文件
+  de: "Der Server hat keinen der Schlüssel Ihres SSH-Agents akzeptiert. Geben Sie ein Kennwort ein oder wählen Sie eine Schlüsseldatei"
+  es: "El servidor no aceptó ninguna clave de su agente SSH. Escriba una contraseña o elija un archivo de clave"
+  pt-BR: "O servidor não aceitou nenhuma chave do seu agente SSH. Digite uma senha ou escolha um arquivo de chave"
+  ja: サーバーは SSH エージェントのどの鍵も受け付けませんでした。パスワードを入力するか、鍵ファイルを選んでください
+  ru: "Сервер не принял ни один из ключей вашего агента SSH. Введите пароль или выберите файл ключа"
+  fr: "Le serveur n'a accepté aucune clé de votre agent SSH. Saisissez un mot de passe ou choisissez un fichier de clé"
+  ko: "서버가 SSH 에이전트의 어떤 키도 받아들이지 않았습니다. 암호를 입력하거나 키 파일을 선택하세요"
+  th: "เซิร์ฟเวอร์ไม่รับคีย์ใดของ SSH agent เลย ป้อนรหัสผ่านหรือเลือกไฟล์คีย์"
 remote.login_failed:
   en: The user name or password is incorrect
   zh-TW: 使用者名稱或密碼不正確

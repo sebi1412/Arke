@@ -137,6 +137,10 @@ pub fn type_label(entry: &Entry) -> String {
         EntryKind::Link { is_dir: true } => return t!("type.folder_link").into_owned(),
         _ => {}
     }
+    // Go's text files, whose `.mod` Windows may call a video (#1607).
+    if crate::filetype::is_go_module_file(&entry.name) {
+        return t!("type.text").into_owned();
+    }
     let ext = entry.extension();
     if ext.is_empty() {
         return t!("type.file").into_owned();

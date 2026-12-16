@@ -1665,6 +1665,32 @@ undo.unsupported:
   fr: "L'annulation n'est pas disponible ici"
   ko: "여기에서는 실행 취소를 사용할 수 없습니다"
   th: "ไม่สามารถเลิกทำได้ที่นี่"
+# Ctrl+Z after something that can't be undone (an extraction among other files, an item restored
+# over another): nothing older is undone in its place.
+undo.blocked:
+  en: "The last operation can't be undone, so nothing was undone"
+  zh-TW: "上一個操作無法復原，所以沒有復原任何操作"
+  zh-CN: "上一个操作无法撤销，因此没有撤销任何操作"
+  de: "Der letzte Vorgang kann nicht rückgängig gemacht werden, daher wurde nichts geändert"
+  es: "La última operación no se puede deshacer, así que no se deshizo nada"
+  pt-BR: "A última operação não pode ser desfeita, então nada foi desfeito"
+  ja: "最後の操作は元に戻せないため、何も元に戻していません"
+  ru: "Последнюю операцию нельзя отменить, поэтому ничего не отменено"
+  fr: "La dernière opération ne peut pas être annulée, rien n'a donc été annulé"
+  ko: "마지막 작업은 실행 취소할 수 없어 아무것도 실행 취소하지 않았습니다"
+  th: "เลิกทำการดำเนินการล่าสุดไม่ได้ จึงไม่ได้เลิกทำสิ่งใด"
+undo.extract_changed:
+  en: "%{name} has changed since it was extracted, so it was left alone"
+  zh-TW: "「%{name}」在解壓縮之後有變動，所以保持原樣"
+  zh-CN: "“%{name}”在解压之后有变动，因此保持原样"
+  de: "%{name} wurde seit dem Extrahieren geändert und daher nicht angetastet"
+  es: "%{name} ha cambiado desde que se extrajo, así que se dejó como está"
+  pt-BR: "%{name} mudou desde que foi extraído, então foi deixado como está"
+  ja: "%{name} は展開後に変更されたため、そのままにしました"
+  ru: "%{name}: содержимое изменилось после извлечения, поэтому оставлено как есть"
+  fr: "%{name} a changé depuis son extraction et a donc été laissé tel quel"
+  ko: "%{name}이(가) 압축을 푼 뒤 변경되어 그대로 두었습니다"
+  th: "%{name} มีการเปลี่ยนแปลงหลังจากแตกไฟล์ จึงปล่อยไว้ตามเดิม"
 op.undo:
   en: Undo
   zh-TW: 復原

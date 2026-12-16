@@ -386,6 +386,8 @@ struct Staged {
     rel: PathBuf,
     size: u64,
     is_dir: bool,
+    /// A folder's date, which tar.exe gave it; a file takes its own along.
+    modified: Option<std::time::SystemTime>,
 }
 
 /// What is in the staging folder, and how many links were left out (never followed or moved).
@@ -408,6 +410,7 @@ fn staged_items(root: &Path) -> io::Result<(Vec<Staged>, u64)> {
                     rel,
                     size: 0,
                     is_dir: true,
+                    modified: item.metadata().and_then(|m| m.modified()).ok(),
                 });
                 pending.push(path);
             } else if kind.is_file() {
@@ -415,6 +418,7 @@ fn staged_items(root: &Path) -> io::Result<(Vec<Staged>, u64)> {
                     rel,
                     size: item.metadata()?.len(),
                     is_dir: false,
+                    modified: None,
                 });
             } else {
                 skipped += 1;
@@ -588,12 +592,13 @@ fn place_staged(
             summary.skipped_unsafe += 1;
             continue;
         };
-        let target = dest.join(rel);
+        let target = dest.join(&rel);
         if item.is_dir {
             fs::create_dir_all(&target).map_err(|source| ArchiveError::Create {
                 path: target.clone(),
                 source,
             })?;
+            places.date_folder(rel, item.modified);
             summary.dirs += 1;
             continue;
         }
@@ -622,6 +627,7 @@ fn place_staged(
         progress.files = summary.files;
         (opts.progress)(progress);
     }
+    places.set_folder_dates();
     progress.done = progress.total;
     (opts.progress)(progress);
     Ok(summary)
@@ -753,6 +759,7 @@ mod tests {
             cancel,
             progress: &|_| {},
             decode_legacy: &|b| String::from_utf8_lossy(b).into_owned(),
+            local_time: &|_| None,
             password: None,
             workers: 1,
         }

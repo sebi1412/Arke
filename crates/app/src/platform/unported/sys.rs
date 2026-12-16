@@ -224,6 +224,11 @@ pub(crate) fn windows_front_to_back() -> Vec<isize> {
 /// Brings `window` to the foreground: left to the system here.
 pub(crate) fn bring_to_front(_window: WindowRef, _also: Option<u32>) {}
 
+/// Whether the window in front is one of Arke's: GPUI's active window says it here.
+pub(crate) const fn owns_foreground() -> bool {
+    true
+}
+
 /// Shows file operations' progress on `window`'s taskbar button: there is no such bar here.
 pub(crate) fn set_taskbar_progress(
     _window: WindowRef,
@@ -364,6 +369,28 @@ pub(crate) fn free_space(_dir: &Path) -> Option<u64> {
 /// The drive letters, for a problem report: none here.
 pub(crate) fn report_drives() -> Vec<crate::platform::types::DriveReport> {
     Vec::new()
+}
+
+/// The full Windows version, for a problem report: none here (Linux says its distribution).
+pub(crate) fn report_edition() -> Option<crate::platform::types::WindowsEdition> {
+    None
+}
+
+/// The libraries from other companies in Arke's process, for a problem report: not told here.
+pub(crate) fn report_modules() -> Vec<crate::platform::types::LoadedModule> {
+    Vec::new()
+}
+
+/// The monitors, for a problem report: not told here (the window's own size and scale are).
+pub(crate) fn report_display(
+    _window: Option<crate::platform::types::WindowRef>,
+) -> crate::platform::types::DisplayReport {
+    crate::platform::types::DisplayReport::default()
+}
+
+/// What a drive letter is: there are no drive letters here.
+pub(crate) fn drive_type(_letter: char) -> u32 {
+    0
 }
 
 /// The security software, for a problem report: there is no security center to ask here.

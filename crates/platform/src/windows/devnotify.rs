@@ -20,6 +20,10 @@
 //!
 //! The same window hears when a phone or other portable device is plugged in or pulled out
 //! (`GUID_DEVINTERFACE_WPD`), so This PC lists it (#292).
+//!
+//! And it hears the broadcast that the system's or the user's environment variables changed
+//! (`WM_SETTINGCHANGE`, "Environment"), which `env_sync.rs` answers on a thread of its own, so
+//! what Arke starts gets the new values (#1568).
 
 use crate::DriveEvent;
 use std::cell::RefCell;
@@ -48,7 +52,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DEVICE_NOTIFY_WINDOW_HANDLE, DefWindowProcW, DispatchMessageW, GUID_IO_VOLUME_DISMOUNT,
     GUID_IO_VOLUME_DISMOUNT_FAILED, GUID_IO_VOLUME_LOCK, GUID_IO_VOLUME_LOCK_FAILED,
     GUID_IO_VOLUME_MOUNT, GUID_IO_VOLUME_UNLOCK, GetMessageW, HDEVNOTIFY, MSG, RegisterClassW,
-    RegisterDeviceNotificationW, WM_APP, WM_DEVICECHANGE, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
+    RegisterDeviceNotificationW, WM_APP, WM_DEVICECHANGE, WM_SETTINGCHANGE, WNDCLASSW,
+    WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::{Owned, PCWSTR, w};
 
@@ -172,6 +177,8 @@ struct Watcher {
     hwnd: HWND,
     volumes: HashMap<char, Volume>,
     events: flume::Sender<DriveEvent>,
+    /// Tells the thread that follows the system's environment variables to read them again.
+    environment: flume::Sender<()>,
 }
 
 thread_local! {
@@ -470,7 +477,33 @@ fn on_shell_notice(wparam: WPARAM, lparam: LPARAM) {
     let _ = unsafe { SHChangeNotification_Unlock(lock) };
 }
 
+/// `WM_SETTINGCHANGE` with "Environment": the system or user variables changed (#1568). The
+/// reading is done on a thread of its own, so this window answers the broadcast at once.
+fn on_setting_change(wparam: WPARAM, lparam: LPARAM) {
+    // The variables' notice has no setting number (`wparam` 0) and names the area; for another
+    // `wparam`, `lparam` isn't necessarily a string.
+    if wparam.0 != 0 || lparam.0 == 0 {
+        return;
+    }
+    // SAFETY: for this notice `lparam` is a NUL-terminated string that Windows keeps valid while
+    // the message is handled.
+    let area = unsafe { PCWSTR(lparam.0 as *const u16).to_string() };
+    if area.is_ok_and(|area| area == "Environment") {
+        WATCHER.with(|cell| {
+            if let Ok(watcher) = cell.try_borrow()
+                && let Some(watcher) = watcher.as_ref()
+            {
+                // Full: a refresh is already waiting, which reads what changed since.
+                let _ = watcher.environment.try_send(());
+            }
+        });
+    }
+}
+
 extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if msg == WM_SETTINGCHANGE {
+        on_setting_change(wparam, lparam);
+    }
     if msg == WM_DEVICECHANGE {
         on_device_change(wparam, lparam);
         // TRUE: never deny a removal (BROADCAST_QUERY_DENY); Arke only gets out of the way.
@@ -532,6 +565,7 @@ fn run(events: flume::Sender<DriveEvent>) -> windows::core::Result<()> {
         hwnd,
         volumes: HashMap::new(),
         events,
+        environment: crate::windows::env_sync::start(),
     };
     // SAFETY: only reads which drive letters exist.
     for letter in letters(unsafe { GetLogicalDrives() }) {

@@ -13,6 +13,7 @@ mod checkpoint;
 mod folders;
 mod hot;
 mod journal;
+mod left_out;
 mod search;
 
 fn wait(what: &str, ok: impl Fn() -> bool) {

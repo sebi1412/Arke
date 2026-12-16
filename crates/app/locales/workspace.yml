@@ -2323,6 +2323,18 @@ layout.tip:
   fr: "Faites glisser les boutons pour les déplacer ; Échap annule."
   ko: "단추를 끌어 이동합니다. Esc 키를 누르면 취소됩니다."
   th: "ลากปุ่มเพื่อย้ายตำแหน่ง กด Esc เพื่อยกเลิก"
+layout.keys:
+  en: "Shift+Alt with an arrow key moves the item, Delete hides it, Enter shows it again; Esc cancels."
+  zh-TW: "Shift+Alt 加方向鍵移動項目，Delete 隱藏，Enter 重新顯示；按 Esc 取消。"
+  zh-CN: "Shift+Alt 加方向键移动项目，Delete 隐藏，Enter 重新显示；按 Esc 取消。"
+  de: "Umschalt+Alt mit einer Pfeiltaste verschiebt das Element, Entf blendet es aus, Eingabe wieder ein; Esc bricht ab."
+  es: "Mayús+Alt con una tecla de flecha mueve el elemento, Supr lo oculta, Entrar lo vuelve a mostrar; Esc cancela."
+  pt-BR: "Shift+Alt com uma seta move o item, Delete o oculta, Enter o mostra de novo; Esc cancela."
+  ja: "Shift+Alt と方向キーで項目を移動、Delete で非表示、Enter で再表示します。Esc でキャンセルします。"
+  ru: "Shift+Alt со стрелкой перемещает элемент, Delete скрывает его, Enter показывает снова; Esc — отмена."
+  fr: "Shift+Alt avec une flèche déplace l'élément, Suppr le masque, Entrée l'affiche de nouveau ; Échap annule."
+  ko: "Shift+Alt와 화살표 키로 항목을 이동하고, Delete로 숨기고, Enter로 다시 표시합니다. Esc 키를 누르면 취소됩니다."
+  th: "กด Shift+Alt พร้อมปุ่มลูกศรเพื่อย้ายรายการ กด Delete เพื่อซ่อน กด Enter เพื่อแสดงอีกครั้ง กด Esc เพื่อยกเลิก"
 layout.unshown:
   en: "Not shown here now"
   zh-TW: "目前沒有顯示的"

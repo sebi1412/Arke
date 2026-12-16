@@ -14,6 +14,7 @@ pub mod dragimage;
 pub mod e_hook;
 pub mod eject;
 pub mod elevation;
+pub(crate) mod env_sync;
 pub mod external_pipe;
 pub mod fast_copy;
 pub(crate) mod fast_move;
@@ -46,10 +47,12 @@ pub mod quick_access;
 pub mod recycle;
 pub mod redirection_guard;
 pub mod registry;
+pub mod share;
 pub mod shell_drop;
 pub mod shell_new;
 pub mod shell_notify;
 pub(crate) mod stuck_io;
+pub mod system_report;
 pub mod takeover;
 pub mod taskbar_progress;
 pub mod text;
@@ -258,6 +261,16 @@ pub fn snap_to_default_button() -> bool {
 pub fn move_cursor_to(x: i32, y: i32) {
     // SAFETY: no pointers; the call only moves the cursor.
     let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::SetCursorPos(x, y) };
+}
+
+/// Plays Windows' default sound ("Default Beep" in the sound scheme), as lists do for a key that
+/// matches nothing. Windows queues it and returns at once, so it is fine on the UI thread; a
+/// failure (no sound device) is silence, as everywhere else.
+pub fn beep() {
+    use windows::Win32::System::Diagnostics::Debug::MessageBeep;
+    use windows::Win32::UI::WindowsAndMessaging::MB_OK;
+    // SAFETY: no pointers; the call only queues a sound.
+    let _ = unsafe { MessageBeep(MB_OK) };
 }
 
 /// The system double-click time (Settings > Bluetooth & devices > Mouse); 500 ms by default.
@@ -611,13 +624,11 @@ pub fn network_drive_roots() -> Vec<PathBuf> {
 /// Whether a path is on the network (`\\server\share\…` or a mapped drive). Uses the path and the
 /// drive type Windows records, no network access.
 pub fn is_network_path(path: &Path) -> bool {
-    let text = path.to_string_lossy();
-    if text.starts_with(r"\\") && !text.starts_with(r"\\?\") && !text.starts_with(r"\\.\") {
-        return true;
-    }
-    path.components().next().is_some_and(|first| {
-        let root = PathBuf::from(format!("{}\\", first.as_os_str().to_string_lossy()));
-        network_drive_roots().contains(&root)
+    arke_core::path::is_network_with(path, |letter| {
+        let root = format!("{letter}:\\");
+        let w = wide(&root);
+        // SAFETY: w is a NUL-terminated "X:\" wide string; reads the recorded drive type only.
+        (unsafe { GetDriveTypeW(PCWSTR(w.as_ptr())) }) == 4
     })
 }
 

@@ -6,7 +6,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, App, ClickEvent, Context, FocusHandle, KeyBinding, Window, div, prelude::*, svg,
+    AnyElement, App, ClickEvent, Context, FocusHandle, KeyBinding, MouseButton, Window, div,
+    prelude::*, svg,
 };
 
 use super::super::{ErrorAction, Explorer};
@@ -506,6 +507,11 @@ impl Explorer {
                 .flex()
                 .flex_col()
                 .gap(theme::s_8())
+                // The toasts take their presses: what is under them (the list, its sideways scroll
+                // bar) doesn't hear them. The buttons run first, as the stack's listener is the
+                // outermost.
+                .occlude()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .children(toasts)
                 .into_any_element(),
         )

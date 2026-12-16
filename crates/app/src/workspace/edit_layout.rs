@@ -36,12 +36,14 @@
 //!   bar or a row of their own, #388), and the bin. It wraps at a narrow width and scrolls when
 //!   short.
 //! - From the keyboard (the editor takes every key while open but the system's Alt+F4 and
-//!   Alt+Space): Tab and Shift+Tab walk the items and the dock's choices and buttons; Shift+Alt
-//!   with the arrows, Home or End moves an item as outside the editor (#836, R-2), the
-//!   navigation group's on to the other place past an end; Delete hides it, Enter on a hidden
-//!   one shows it again; Esc cancels. Screen readers hear the item the keyboard is on, and what
-//!   moved, in the words the region menus use. The tip shows the first time only
-//!   (`Settings::layout_tip_seen`).
+//!   Alt+Space): Tab and Shift+Tab, or the arrows, walk the items and the dock's choices and
+//!   buttons that are drawn, Home and End go to the first and the last; Shift+Alt with the
+//!   arrows, Home or End moves an item as outside the editor (#836, R-2), the navigation
+//!   group's on to the other place past an end; Delete hides it, Enter on a hidden one shows it
+//!   again; Esc cancels. Screen readers hear these keys as the editor opens, the item the
+//!   keyboard is on, and what moved, in the words the region menus use. Closed, the keyboard
+//!   goes back to the sidebar or the pane row if it was there, else to the tab. The tip shows
+//!   the first time only (`Settings::layout_tip_seen`).
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
@@ -272,7 +274,9 @@ pub(super) struct Editor {
     /// The editor's keyboard focus: one stop for the whole editor, the item it is on being the
     /// cursor.
     focus: FocusHandle,
-    /// Where the keyboard is.
+    /// What had the keyboard when the editor opened (see [`Workspace::layout_back`]).
+    back: Option<FocusHandle>,
+    /// Where the keyboard was put last; where it is now is [`Self::cursor_in`]'s to say.
     cursor: Option<Stop>,
     /// What screen readers were last told.
     said: Option<String>,
@@ -300,6 +304,24 @@ impl Drop for Editor {
         marks::stop(&self.marks);
     }
 }
+
+impl Editor {
+    /// Where the keyboard is: where it was put, or the first stop when that one isn't drawn
+    /// (#1690). `None` until the window has been drawn once with the editor open, which is when
+    /// it is known what is (`drawn`).
+    fn cursor_in(&self, arrangement: &Arrangement, drawn: &Drawn) -> Option<Stop> {
+        if drawn.is_empty() {
+            return None;
+        }
+        let stops = arrangement.drawn_stops(drawn);
+        self.cursor
+            .filter(|cursor| stops.contains(cursor))
+            .or_else(|| stops.first().copied())
+    }
+}
+
+/// Where the window drew what is arranged, in the last frame (`layout/marks.rs`).
+type Drawn = HashMap<Mark, Bounds<Pixels>>;
 
 /// What the editor draws, worked out from the settings.
 struct Arrangement {
@@ -386,6 +408,22 @@ impl Arrangement {
         stops.extend(Scene::ALL.map(Stop::Scene));
         stops.extend(TabsAt::ALL.map(Stop::Tabs));
         stops.extend([Stop::Reset, Stop::Cancel, Stop::Done]);
+        stops
+    }
+
+    /// The stops that are drawn now: a page (Home) has no pane bar, and the collapsed sidebar
+    /// neither its top row's buttons nor the sections' headings. On one of those the keyboard
+    /// would be nowhere, with no ring and nothing read.
+    fn drawn_stops(&self, drawn: &Drawn) -> Vec<Stop> {
+        let mut stops = self.stops();
+        stops.retain(|stop| match stop {
+            Stop::Piece(item) if self.window_pieces().any(|piece| piece == *item) => {
+                drawn.contains_key(&Mark::Item(*item))
+            }
+            // On the editor's own bar, drawn over the pane's.
+            Stop::Piece(_) => drawn.contains_key(&Mark::PaneBar),
+            Stop::Scene(_) | Stop::Tabs(_) | Stop::Reset | Stop::Cancel | Stop::Done => true,
+        });
         stops
     }
 
@@ -1130,7 +1168,7 @@ struct Paint {
     ring: bool,
     reorder: Rc<Reorder<Item>>,
     ws: WeakEntity<Workspace>,
-    drawn: HashMap<Mark, Bounds<Pixels>>,
+    drawn: Drawn,
     /// The window's size: outlines and labels stay in it.
     viewport: gpui::Size<Pixels>,
     /// Where the labels placed so far this frame are ([`tag_spot`]).
@@ -1856,11 +1894,13 @@ impl Workspace {
             });
         }
         self.menu = None;
+        let back = self.keys_before_menu(window, cx);
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         self.edit = Some(Editor {
             before,
             focus,
+            back,
             cursor: first,
             said: None,
             reorder: Rc::default(),
@@ -1887,7 +1927,7 @@ impl Workspace {
     }
 
     /// Closes the layout editor: Done keeps what changed (`keep`), Cancel and Esc put the
-    /// arrangement back as the editor found it. The keyboard goes back to the tab.
+    /// arrangement back as the editor found it. The keyboard goes back where it was.
     pub(super) fn end_layout_edit(
         &mut self,
         keep: bool,
@@ -1901,8 +1941,26 @@ impl Workspace {
         if !keep {
             change(cx, |s| editor.before.restore(s));
         }
-        self.focus_active(window, cx);
+        match self.layout_back(editor.back.as_ref(), cx) {
+            Some(back) => window.focus(&back, cx),
+            None => self.focus_active(window, cx),
+        }
         self.redraw_marked(cx);
+    }
+
+    /// Where the keyboard goes back to as the editor closes, `back` being what had it: the
+    /// sidebar or the active pane's row, if it is still drawn. `None`: the tab, which is where it
+    /// goes from a box or a menu too, as after the command palette.
+    fn layout_back(
+        &self,
+        back: Option<&FocusHandle>,
+        cx: &mut Context<Self>,
+    ) -> Option<FocusHandle> {
+        let back = back?;
+        let sidebar = self.sidebar.read(cx).focus == *back;
+        let row =
+            self.page_focus(cx).is_none() && self.active_view().read(cx).toolbar_focus() == back;
+        (row || (sidebar && Self::sidebar_takes_keys(cx))).then(|| back.clone())
     }
 
     /// Esc during a drag in the editor: the arrangement goes back to how it was when the drag
@@ -1949,6 +2007,10 @@ impl Workspace {
             match (key, m.shift) {
                 ("escape", false) => self.end_layout_edit(false, window, cx),
                 ("tab", back) => self.step_layout_cursor(back, cx),
+                ("right" | "down", false) => self.step_layout_cursor(false, cx),
+                ("left" | "up", false) => self.step_layout_cursor(true, cx),
+                ("home", false) => self.move_layout_cursor(|_, _| 0, cx),
+                ("end", false) => self.move_layout_cursor(|_, count| count - 1, cx),
                 ("delete", false) => self.hide_layout_cursor(cx),
                 ("enter" | "space", false) => self.press_layout_cursor(window, cx),
                 _ => {}
@@ -1980,30 +2042,58 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Tab (or Shift+Tab, `back`): the next stop, round from the last to the first.
+    /// The stop the keyboard is on ([`Editor::cursor_in`]).
+    fn layout_cursor(&self, cx: &App) -> Option<Stop> {
+        let editor = self.edit.as_ref()?;
+        editor.cursor_in(&arrangement(editor.scene, cx), &editor.marks.seen())
+    }
+
+    /// Tab, Right or Down (or `back`, Shift+Tab, Left or Up): the next stop, round from the last
+    /// to the first.
     fn step_layout_cursor(&mut self, back: bool, cx: &mut Context<Self>) {
-        let stops = arrangement(self.layout_scene(), cx).stops();
+        self.move_layout_cursor(
+            |at, count| match (at, back) {
+                (None, false) => 0,
+                (None, true) => count - 1,
+                (Some(at), false) => (at + 1) % count,
+                (Some(at), true) => (at + count - 1) % count,
+            },
+            cx,
+        );
+    }
+
+    /// The keyboard goes to the stop `pick` chooses from its place and how many are drawn; a
+    /// section of the sidebar is scrolled into view.
+    fn move_layout_cursor(
+        &mut self,
+        pick: impl FnOnce(Option<usize>, usize) -> usize,
+        cx: &mut Context<Self>,
+    ) {
+        let now = self.layout_cursor(cx);
         let Some(editor) = self.edit.as_mut() else {
             return;
         };
-        let count = stops.len();
-        let at = editor
-            .cursor
-            .and_then(|cursor| stops.iter().position(|s| *s == cursor));
-        let next = match (at, back) {
-            (None, false) => 0,
-            (None, true) => count.saturating_sub(1),
-            (Some(at), false) => (at + 1) % count,
-            (Some(at), true) => (at + count - 1) % count,
-        };
-        editor.cursor = stops.get(next).copied();
+        let drawn = editor.marks.seen();
+        let stops = arrangement(editor.scene, cx).drawn_stops(&drawn);
+        // Never empty: the dock's are always there.
+        let at = now.and_then(|now| stops.iter().position(|s| *s == now));
+        editor.cursor = stops.get(pick(at, stops.len())).copied();
+        if let Some(Stop::Piece(item)) = editor.cursor
+            && let Some(row) = drawn.get(&Mark::Item(item))
+        {
+            let runs = super::sidebar::SectionRuns::of(Self::horizontal_tabs(cx), cx);
+            let below = runs.below.contains(&item);
+            if below || runs.above.contains(&item) {
+                self.sidebar.read(cx).reveal_row(*row, below);
+            }
+        }
         cx.notify();
     }
 
     /// Shift+Alt with an arrow, Home or End: the item the keyboard is on moves, the keyboard
     /// staying on it.
     fn shift_layout_cursor(&mut self, to: KeyMove, cx: &mut Context<Self>) {
-        let Some(Stop::Piece(item)) = self.edit.as_ref().and_then(|e| e.cursor) else {
+        let Some(Stop::Piece(item)) = self.layout_cursor(cx) else {
             return;
         };
         // What moves slides there, as under a drag.
@@ -2021,7 +2111,7 @@ impl Workspace {
     /// Delete: the item the keyboard is on is hidden (if it can be), staying where it is,
     /// faded.
     fn hide_layout_cursor(&mut self, cx: &mut Context<Self>) {
-        let Some(Stop::Piece(item)) = self.edit.as_ref().and_then(|e| e.cursor) else {
+        let Some(Stop::Piece(item)) = self.layout_cursor(cx) else {
             return;
         };
         if !hideable(item) {
@@ -2057,7 +2147,7 @@ impl Workspace {
     /// strip is chosen, Reset puts the whole arrangement back as built, Cancel and Done close
     /// the editor.
     fn press_layout_cursor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match self.edit.as_ref().and_then(|e| e.cursor) {
+        match self.layout_cursor(cx) {
             Some(Stop::Piece(item)) => self.show_layout_item(item, cx),
             Some(Stop::Scene(scene)) => self.set_layout_scene(scene, cx),
             Some(Stop::Tabs(place)) => {
@@ -2136,12 +2226,14 @@ impl Workspace {
     /// What the editor's layer and its dock are drawn with this frame.
     fn layout_paint(&self, window: &Window, cx: &Context<Self>) -> Option<(Paint, Arrangement)> {
         let editor = self.edit.as_ref()?;
+        let arrangement = arrangement(editor.scene, cx);
+        let drawn = editor.marks.seen();
         let paint = Paint {
-            cursor: editor.cursor,
+            cursor: editor.cursor_in(&arrangement, &drawn),
             ring: editor.focus.is_focused(window) && window.last_input_was_keyboard(),
             reorder: Rc::clone(&editor.reorder),
             ws: cx.entity().downgrade(),
-            drawn: editor.marks.seen(),
+            drawn,
             viewport: window.viewport_size(),
             tags: RefCell::default(),
             dragging: editor.dragging.get(),
@@ -2149,7 +2241,7 @@ impl Workspace {
             last_swap: Rc::clone(&editor.last_swap),
             scene: editor.scene,
         };
-        Some((paint, arrangement(editor.scene, cx)))
+        Some((paint, arrangement))
     }
 
     /// The editor, while it is open, as a layer over the window drawn as it is (the window's own
@@ -2181,6 +2273,7 @@ impl Workspace {
                 .track_focus(&editor.focus)
                 .key_context("LayoutEditor")
                 .a11y(gpui::Role::Group, t!("layout.edit"))
+                .aria_description(t!("layout.keys"))
                 .a11y_announce(move || said)
                 .absolute()
                 .inset_0()

@@ -265,6 +265,11 @@ pub(crate) fn explain(failed: &mut [ItemFailure]) {
 thread_local! {
     /// Hide Windows' progress window for the operation on this thread; Arke draws its own.
     static HIDE_PROGRESS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Windows may have to ask whether to delete items for good that don't fit the Recycle Bin
+    /// ([`fast_recycle::Limits::take`] couldn't tell). It can only ask in its own progress window:
+    /// without one (`FOF_SILENT`) the question reads "An unknown error has occurred", and its
+    /// "Try Again" deletes everything for good (#1132). So the engine keeps its window then.
+    static WINDOWS_ASKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// What the progress sink checks before each item it is about to write ([`guard`]).

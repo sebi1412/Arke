@@ -272,6 +272,12 @@ impl Explorer {
         self.toolbar.focus.is_focused(window)
     }
 
+    /// The pane row's place for the keyboard, for what took it from there to give it back, on the
+    /// button it was on.
+    pub(crate) const fn toolbar_focus(&self) -> &FocusHandle {
+        &self.toolbar.focus
+    }
+
     /// F6: the keyboard goes to the pane row, on its first button.
     pub(crate) fn focus_toolbar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.toolbar.at = None;
@@ -468,7 +474,7 @@ impl Explorer {
     /// The open flyout's choices, in order; none while neither is open.
     pub(super) fn flyout_choices(&self) -> Vec<Choice> {
         if self.sort_options.is_open() {
-            super::sortopts::sort_choices()
+            super::sortopts::sort_choices(&self.sort_columns())
         } else if self.view_options.is_open() {
             self.view_choices()
         } else {

@@ -372,13 +372,13 @@ pub(crate) static COMMANDS: &[Command] = &[
     ),
     command!(
         files "undo",
-        EXPLORER,
+        crate::explorer::ops::UNDO_CONTEXTS,
         ["ctrl-z"],
         crate::explorer::ops::UndoFileOp
     ),
     command!(
         files "redo",
-        EXPLORER,
+        crate::explorer::ops::UNDO_CONTEXTS,
         ["ctrl-y", "ctrl-shift-z"],
         crate::explorer::ops::RedoFileOp
     ),
@@ -826,6 +826,19 @@ mod global_tests {
         assert!(!assignable_to(global, &key("shift-delete")));
         assert!(assignable_to(global, &key("ctrl-alt-f")));
         assert!(assignable_to(global, &key("win-space")));
+    }
+
+    /// #1688: Windows hands over the character Shift made (`>`) with Shift gone, so Alt+Shift+.
+    /// arrives as `alt->`. It has to be a key the system can register, like Ctrl+Alt+. is.
+    #[test]
+    fn the_global_command_takes_alt_shift_with_punctuation() {
+        let global = find("global_search").unwrap();
+        for pressed in [
+            "alt->", "alt-<", "alt-\"", "alt-?", "alt-:", "alt-_", "alt-+",
+        ] {
+            assert!(assignable_to(global, &key(pressed)), "{pressed}");
+        }
+        assert!(assignable_to(global, &key("ctrl-alt-.")));
     }
 }
 

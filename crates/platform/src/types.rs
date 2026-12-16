@@ -777,6 +777,9 @@ pub struct OpProgress {
     /// over, #678): the time it took so far counts for neither the speed nor the time left. Taken
     /// back by whoever shows the progress.
     pub restart: std::sync::atomic::AtomicBool,
+    /// Items on their way to the Recycle Bin were deleted for good instead: Windows asked, as
+    /// they didn't fit, and the user agreed (#1132).
+    pub deleted_for_good: std::sync::atomic::AtomicBool,
     /// Paused from its card: the operation starts no new work until resumed (see [`Pause`]).
     pub pause: Pause,
     /// What the operation did, for the one line it leaves in the log when it ends.
@@ -1029,6 +1032,62 @@ pub enum DriveKind {
     Unknown,
 }
 
+/// The Windows version as Windows words it, for a problem report.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WindowsEdition {
+    /// "Windows 11 Pro".
+    pub product: String,
+    /// The release, "25H2", when Windows names one.
+    pub release: Option<String>,
+    /// The build number, 26200.
+    pub build: u32,
+    /// The build's revision (the part after the dot of `26200.7019`).
+    pub revision: Option<u32>,
+}
+
+/// A library loaded in Arke's process that Microsoft didn't publish.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoadedModule {
+    /// Its file name, without a folder.
+    pub name: String,
+    /// The company its version information names, when it has any.
+    pub publisher: Option<String>,
+}
+
+/// One monitor as a problem report describes it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MonitorReport {
+    /// Its resolution in pixels, as the display is set to (not as a program that doesn't know
+    /// about scaling is told).
+    pub size: (u32, u32),
+    /// Its scale in whole percent (200 for 192 dpi).
+    pub scale: u32,
+    /// The main monitor.
+    pub primary: bool,
+}
+
+/// What Windows says of how a window is shown.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WindowDisplay {
+    /// The size of the window's drawing area in pixels, as Windows has it.
+    pub size: (u32, u32),
+    /// The scale Windows uses for it, in whole percent.
+    pub scale: u32,
+    /// How the window's program is said to handle scaling ("per-monitor v2", "unaware"...).
+    pub awareness: &'static str,
+}
+
+/// The monitors, and how Arke handles their scaling, for a problem report.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DisplayReport {
+    /// Each monitor.
+    pub monitors: Vec<MonitorReport>,
+    /// How the process handles scaling, as Windows has it ("per-monitor v2", "unaware"...).
+    pub awareness: Option<&'static str>,
+    /// The window asked about.
+    pub window: Option<WindowDisplay>,
+}
+
 /// An app Windows offers for a file's type under "Open with" (#821), as the menu host reads it
 /// (`windows::open_with::recommended_apps`) and sends it to Arke.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -1076,6 +1135,26 @@ pub struct PdfRender {
     pub pages: u32,
     /// The page.
     pub image: arke_core::thumbs::Thumbnail,
+}
+
+/// What there is of an online-only cloud file's thumbnail.
+#[derive(Clone, Debug, Default)]
+pub struct CloudThumb {
+    /// The picture; a smaller one than asked for if it is still `pending`.
+    pub picture: Option<arke_core::thumbs::Thumbnail>,
+    /// The sync client is getting it from its server: there may be one when asked again.
+    pub pending: bool,
+    /// Why there is none (or not yet), for the log.
+    pub why: Option<String>,
+}
+
+impl From<Option<arke_core::thumbs::Thumbnail>> for CloudThumb {
+    fn from(picture: Option<arke_core::thumbs::Thumbnail>) -> Self {
+        Self {
+            picture,
+            ..Self::default()
+        }
+    }
 }
 
 /// What the app's `Shell::cloud_scan` found for a folder.

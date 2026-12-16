@@ -144,8 +144,8 @@ impl Explorer {
             AppEvent::CloudItems {
                 dir,
                 checked,
-                pending,
-            } => self.handle_cloud_items(&dir, &checked, &pending, cx),
+                found,
+            } => self.handle_cloud_items(&dir, &checked, &found, cx),
             AppEvent::CloudRechecked {
                 dir,
                 generation,
@@ -182,6 +182,10 @@ impl Explorer {
                 self.notice.text = Some(msg);
                 cx.notify();
             }
+            AppEvent::Made { verb, items } => {
+                let undo = crate::shell::Undo::Remove(items);
+                super::ops::UndoHistory::push(cx, verb, undo, None, true);
+            }
             AppEvent::Notice(Err(msg)) => {
                 self.error = Some(msg);
                 cx.notify();
@@ -210,8 +214,9 @@ impl Explorer {
                 job,
                 result,
                 folder,
+                undo,
             } => {
-                self.handle_extract_done(job, result, folder, cx);
+                self.handle_extract_done(job, result, folder, undo, cx);
             }
             AppEvent::ArchiveJobDropped(job) => self.handle_archive_job_dropped(job, cx),
             event @ (AppEvent::Preview { .. }
@@ -777,6 +782,8 @@ impl Explorer {
     fn commit_navigation(&mut self, pending: PendingNav, path: &Path, sorted_by: SortSpec) -> bool {
         self.failed = None;
         let previous = self.model.as_ref().map(|m| m.path.clone());
+        // A page over the pane (Home) is what is left, not the folder under it.
+        let from_page = self.page.is_some();
         // Where the pane was: the page over it, else the folder.
         let from = self.here();
         let to = Location::Folder(path.to_path_buf());
@@ -794,12 +801,13 @@ impl Explorer {
             }
         }
         if pending.kind != NavKind::Refresh {
-            // Going up selects the folder we came from; "Open file location" selects the given
-            // item.
+            // Going up selects the folder we came from (not from a page, Home: the folder under
+            // it was not entered from); "Open file location" selects the given item.
             let mut keep = pending.select;
             if keep.is_empty()
                 && let Some(came_from) = previous
                     .as_deref()
+                    .filter(|_| !from_page)
                     .and_then(|prev| child_toward(path, prev))
             {
                 keep.push(came_from);

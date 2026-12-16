@@ -1529,16 +1529,7 @@ fn same_refs_volume(src: &Path, dst: &Path) -> bool {
 /// Whether `path` is on the network: a UNC path, or a drive letter that `drive_type` (the
 /// `GetDriveTypeW` answer for a letter) says is remote. Path text only, apart from `drive_type`.
 fn is_network_path(path: &Path, drive_type: impl FnOnce(char) -> u32) -> bool {
-    let Some(Component::Prefix(prefix)) = path.components().next() else {
-        return false;
-    };
-    match prefix.kind() {
-        Prefix::UNC(..) | Prefix::VerbatimUNC(..) => true,
-        Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => {
-            drive_type(char::from(letter)) == DRIVE_REMOTE
-        }
-        Prefix::Verbatim(_) | Prefix::DeviceNS(_) => false,
-    }
+    arke_core::path::is_network_with(path, |letter| drive_type(letter) == DRIVE_REMOTE)
 }
 
 /// The drive type of `letter:\`, local mount information only.
@@ -1768,6 +1759,43 @@ mod tests {
         assert!(!is_network_path(Path::new(r"\\?\C:\a.txt"), remote));
         assert!(!is_network_path(Path::new(r"\\.\PIPE\x"), remote));
         assert!(!is_network_path(Path::new("relative.txt"), remote));
+    }
+
+    /// The three places that ask whether a path is on the network (this one, the platform layer's
+    /// and the core's) say the same for the same path. These need no drive letter, which would
+    /// be asked of the machine the test runs on.
+    #[test]
+    fn every_network_check_gives_the_same_answer() {
+        let table = [
+            (r"\\server\share\a.txt", true),
+            (r"\\?\UNC\server\share\a.txt", true),
+            ("//server/share/a.txt", true),
+            (r"\\.\PIPE\x", false),
+            (
+                r"\\?\Volume{0f1e2d3c-0000-0000-0000-000000000000}\a.txt",
+                false,
+            ),
+            ("relative.txt", false),
+            ("", false),
+        ];
+        for (text, network) in table {
+            let path = Path::new(text);
+            assert_eq!(
+                is_network_path(path, |_| DRIVE_FIXED),
+                network,
+                "fast copy: {text}"
+            );
+            assert_eq!(
+                crate::windows::is_network_path(path),
+                network,
+                "platform layer: {text}"
+            );
+            assert_eq!(
+                arke_core::fs::is_network_path(path),
+                network,
+                "core: {text}"
+            );
+        }
     }
 
     /// Windows shares are taken; WSL (not SMB) and WebDAV (no named streams) are not, nor local

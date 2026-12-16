@@ -485,6 +485,33 @@ pub enum RootDrive {
     Seeking(String),
 }
 
+/// Why a root couldn't be listed (#1499).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RootFailure {
+    /// No permission (a protected system partition that has a letter): trying again soon changes
+    /// nothing, so the index is built without it.
+    Denied,
+    /// Anything else (offline, not ready, locked, an I/O error): away for now, which doesn't mean
+    /// it is empty.
+    Away,
+}
+
+impl RootFailure {
+    /// What listing a root failing with `err` means.
+    pub(crate) fn of(err: &io::Error) -> Self {
+        let kind = match err.raw_os_error() {
+            // An HRESULT, as listings on Windows fail with, has no kind of its own.
+            Some(code) => io::Error::from_raw_os_error(crate::net::win32_code(code)).kind(),
+            None => err.kind(),
+        };
+        if kind == io::ErrorKind::PermissionDenied {
+            Self::Denied
+        } else {
+            Self::Away
+        }
+    }
+}
+
 /// A built index. Immutable once built; changes go into the [`Overlay`].
 #[derive(Default, Debug)]
 pub struct Index {
@@ -544,8 +571,8 @@ pub struct BuildProgress {
     /// Folders a refresh took over from the old index without listing them (see
     /// [`Index::refresh`]).
     pub reused: AtomicUsize,
-    /// Roots that couldn't be listed (see [`Index::roots_failed`]).
-    pub failed_roots: AtomicUsize,
+    /// Roots that couldn't be listed, by their place among the build's roots, and why.
+    pub failed_roots: parking_lot::Mutex<Vec<(usize, RootFailure)>>,
     /// Set by the caller when there's no index to search yet: the walk then puts a copy of what
     /// it has so far in `partial` every few seconds.
     pub want_partial: AtomicBool,

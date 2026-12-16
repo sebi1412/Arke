@@ -673,6 +673,87 @@ fn link_target_column_and_go_to_target(cx: &mut TestAppContext) {
     });
 }
 
+/// #1687: a screen reader reads of an item what its view shows: the name alone in the views
+/// without columns, the name and the columns shown, in their order, in Details, and a search
+/// result's own columns in the results.
+#[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
+fn an_item_is_read_as_its_view_shows_it(cx: &mut TestAppContext) {
+    use crate::explorer::ViewMode;
+    let time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let note = Entry::new("notes.txt", EntryKind::File, 1536, Some(time), 0x21);
+    let fs = FakeFs::new();
+    fs.insert_dir(r"C:\read", vec![note.clone()]);
+    let (view, cx) = setup(cx, fs, Arc::default(), r"C:\read");
+    wait_until(cx, &view, "load", loaded(r"C:\read"));
+    app_wide_columns(cx);
+    let read = |cx: &mut VisualTestContext| -> Vec<String> {
+        screen::connect(cx);
+        let mut rows = screen::Screen::read(cx).labels("ListBoxOption");
+        rows.retain(|row| row.starts_with("notes.txt"));
+        rows
+    };
+    // What the fake shell makes of any time.
+    let date = "2026-01-01 00:00";
+    let size = arke_core::format::format_size(1536);
+    let kind = arke_core::format::type_label(&note);
+
+    let show = |cx: &mut VisualTestContext, action: &dyn gpui::Action| {
+        cx.update(|window, cx| window.dispatch_action(action.boxed_clone(), cx));
+        cx.run_until_parked();
+    };
+    let views: [(&dyn gpui::Action, ViewMode); 4] = [
+        (&crate::explorer::ViewIconsMedium, ViewMode::Icons),
+        (&crate::explorer::ViewList, ViewMode::List),
+        (&crate::explorer::ViewColumns, ViewMode::Columns),
+        (&crate::explorer::ViewPhotos, ViewMode::Photos),
+    ];
+    for (action, mode) in views {
+        show(cx, action);
+        assert_eq!(view.update(cx, |v, _| v.view_mode), mode);
+        assert_eq!(read(cx), ["notes.txt"], "{mode:?}");
+    }
+
+    show(cx, &crate::explorer::ViewDetails);
+    assert_eq!(
+        read(cx),
+        [["notes.txt", date, &kind, &size].join(", ")],
+        "Details, its columns in their order"
+    );
+    change_settings(cx, |st| {
+        st.show_type = false;
+        st.show_extension = true;
+        st.show_attributes = true;
+    });
+    assert_eq!(
+        read(cx),
+        [["notes.txt", date, ".txt", "RA", &size].join(", ")],
+        "Type hidden, Extension and Attributes shown"
+    );
+    change_settings(cx, |st| {
+        st.show_modified = false;
+        st.show_type = true;
+        st.show_extension = false;
+        st.column_order = ["size", "attributes", "type"].map(str::to_owned).to_vec();
+    });
+    assert_eq!(
+        read(cx),
+        [["notes.txt", &size, "RA", &kind].join(", ")],
+        "another order, without a date"
+    );
+
+    // Search results have columns of their own: Location, Date modified, Size.
+    cx.dispatch_action(FocusSearch);
+    cx.simulate_input("notes");
+    wait_until(cx, &view, "the hit", |v| final_hits(v) == ["notes.txt"]);
+    let here = t!("list.here");
+    assert_eq!(
+        read(cx),
+        [["notes.txt", &here, date, &size].join(", ")],
+        "a search result"
+    );
+}
+
 /// A folder of pictures at `dir`: each of `shapes` is a PNG of that width and height, named in
 /// order `a.png`, `b.png`..., plus a text file. Unique paths per test: the header cache is shared.
 fn dimensions_fs(dir: &str, shapes: &[(u32, u32)]) -> Arc<FakeFs> {
@@ -728,8 +809,9 @@ fn dimensions_column_shows_picture_sizes_once_read(cx: &mut TestAppContext) {
             .find(|label| label == name || label.starts_with(&start))
     };
     wait_screen(cx, "sizes read", |cx| {
-        row_read(cx, "a.png").is_some_and(|row| row.ends_with(", 400 \u{d7} 300"))
-            && row_read(cx, "b.png").is_some_and(|row| row.ends_with(", 50 \u{d7} 20"))
+        // Size comes after it.
+        row_read(cx, "a.png").is_some_and(|row| row.contains(", 400 \u{d7} 300, "))
+            && row_read(cx, "b.png").is_some_and(|row| row.contains(", 50 \u{d7} 20, "))
     });
     let note = row_read(cx, "note.txt").expect("note.txt's row is listed");
     assert!(!note.contains('\u{d7}'), "a text file has no size: {note}");

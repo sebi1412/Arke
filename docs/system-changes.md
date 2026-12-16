@@ -52,7 +52,9 @@ never records what you type. When File Explorer opens at Home or This PC anyway,
 saying how long ago a key and a Windows key reached the hook, and whether Shift, Ctrl or Alt was held
 with a Win+E; when the program in front ran as administrator (Windows passes none of its keys to
 the hook then), also that program's file name. Where no hook runs, the line says instead what Arke
-read to decide that Windows doesn't send Win+E straight to File Explorer. The same Windows change sends the taskbar's File Explorer icon straight to File Explorer,
+read to decide that Windows doesn't send Win+E straight to File Explorer. Each Win+E Arke takes gets
+a line too: how long the hook took, and whether another program's keyboard hook kept the key or sent
+it again. The same Windows change sends the taskbar's File Explorer icon straight to File Explorer,
 which Arke does not work around: Settings › Integration says so under the setting, and the way to
 have the icon open Arke is to unpin File Explorer from the taskbar and pin Arke instead.
 

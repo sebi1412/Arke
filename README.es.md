@@ -208,6 +208,8 @@ lugar](docs/what-arke-wont-do.md) (en inglés).
   Guardar lo exigiría; [estado actual](https://github.com/Koimsurai/Arke/discussions/1288).
 - **Ejecutarse como administrador por su cuenta.** Solo la operación que lo necesita lo pide.
 - **Soporte especial para un solo programa.**
+- **El menú contextual propio de Windows** en lugar del de Arke. Los elementos de otros programas también
+  están en el menú de Arke, todos en el primer nivel si lo prefiere.
 - **Acceso a la red que usted no pidió**, ni telemetría.
 - **Un navegador web** dentro de Arke.
 - **Un ajuste para cada preferencia**, ni **nada que haga Arke más lento**.

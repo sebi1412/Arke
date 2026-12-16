@@ -445,6 +445,64 @@ fn a_folder_keeps_its_details_beside_its_contents(cx: &mut TestAppContext) {
     assert_eq!(bounds(cx, "pane-info-value-0"), loading, "details stay put");
 }
 
+/// A previewed folder lists what its own listing would: dot names only while they don't count as
+/// hidden or hidden items are shown, and protected system files only with their own setting. It is
+/// listed again when the settings change.
+#[gpui::test]
+fn a_previewed_folder_hides_what_the_list_would(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    fs.insert_dir(r"C:\p", vec![dir("docs")]);
+    fs.insert_dir(
+        Path::new(r"C:\p").join("docs"),
+        vec![
+            file(".env", 1),
+            Entry::new("hidden.txt", EntryKind::File, 1, None, 0x2),
+            file("plain.txt", 1),
+            Entry::new("system.ini", EntryKind::File, 1, None, 0x6),
+        ],
+    );
+    let (view, cx) = setup(cx, fs, Arc::new(FakeShell::default()), r"C:\p");
+    wait_until(cx, &view, "load", loaded(r"C:\p"));
+    cx.simulate_resize(gpui::size(px(1200.), px(900.)));
+    let change = |cx: &mut VisualTestContext, show_hidden: bool, show_protected: bool| {
+        cx.update(|_, cx| {
+            crate::settings::SettingsStore::global(cx).update(cx, |s, cx| {
+                s.update(
+                    |st| {
+                        st.preview_pane = true;
+                        st.hide_dotfiles = true;
+                        st.show_hidden = show_hidden;
+                        st.show_protected = show_protected;
+                    },
+                    cx,
+                );
+            });
+        });
+        cx.run_until_parked();
+    };
+    change(cx, false, false);
+    cx.simulate_keystrokes("down");
+    let listed = |v: &Explorer, cx: &App| -> Vec<String> {
+        let body = v.preview.read(cx).shown().map(|p| &p.body);
+        if let Some(PreviewBody::Folder { entries, .. }) = body {
+            entries.iter().map(|e| e.name.to_string()).collect()
+        } else {
+            Vec::new()
+        }
+    };
+    wait_until_app(cx, &view, "previewed", |v, cx| !listed(v, cx).is_empty());
+    assert_eq!(view.update(cx, |v, cx| listed(v, cx)), ["plain.txt"]);
+
+    change(cx, true, false);
+    wait_until_app(cx, &view, "hidden items shown", |v, cx| {
+        listed(v, cx) == [".env", "hidden.txt", "plain.txt"]
+    });
+    change(cx, true, true);
+    wait_until_app(cx, &view, "protected files shown", |v, cx| {
+        listed(v, cx) == [".env", "hidden.txt", "plain.txt", "system.ini"]
+    });
+}
+
 /// Waits until the Info list's row `label` says `want`.
 fn wait_info(cx: &mut VisualTestContext, label: &str, want: &str) {
     let deadline = Instant::now() + Duration::from_secs(20);

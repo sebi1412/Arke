@@ -597,7 +597,7 @@ impl Sidebar {
             // the page and shows the folder under it. Home and the Recycle Bin
             // with a history before them step through it like any other
             // location.
-            ghost_button(
+            let close = ghost_button(
                 "back",
                 Icon::ArrowLeft,
                 true,
@@ -614,8 +614,11 @@ impl Sidebar {
                     this.close_home(window, cx);
                     this.close_whats_new(window, cx);
                 }),
-            )
-            .into_any_element()
+            );
+            // The layout editor arranges it here too: over Home it found no Back (#1690).
+            marks::mark(div(), Mark::Item(crate::layout::Item::Back))
+                .child(close)
+                .into_any_element()
         } else {
             // Hovering here during a drag goes back after a countdown, an escape hatch for a
             // wrong spring-open.

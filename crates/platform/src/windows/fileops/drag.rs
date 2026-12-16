@@ -42,9 +42,76 @@ pub fn drag_out(
             | effect(offers.moves, DROPEFFECT_MOVE).0
             | effect(offers.links, DROPEFFECT_LINK).0,
     );
-    let data = drag_data_object(paths)?;
-    add_hdrop(&data, paths)?;
-    drag_object_out(&data, image, after_lost_press, effects)
+    let data = DragData::new(paths)?;
+    drag_object_out(&data.object, image, after_lost_press, effects)
+}
+
+/// What a drag of local files offers the program they are dropped on, for as long as it runs.
+struct DragData {
+    object: windows::Win32::System::Com::IDataObject,
+    _background: BackgroundDrop,
+}
+
+impl DragData {
+    fn new(paths: &[PathBuf]) -> Result<Self, PlatformError> {
+        let background = BackgroundDrop::allow();
+        let object = drag_data_object(paths)?;
+        add_hdrop(&object, paths)?;
+        Ok(Self {
+            object,
+            _background: background,
+        })
+    }
+}
+
+/// Lets the program files are dropped on copy them in the background while this lives (#1583).
+///
+/// The shell's data object offers that (`IDataObjectAsyncCapability`) only on a thread with a
+/// thread reference, and without one ignores `SetAsyncMode` and still reports success. File
+/// Explorer then copies within its `Drop`, and it and Arke, waiting in the drag loop, both stand
+/// still until the last byte. Set for the drag only, so no other shell call on this thread starts
+/// to work differently.
+struct BackgroundDrop {
+    before: Option<windows::core::IUnknown>,
+}
+
+impl BackgroundDrop {
+    fn allow() -> Self {
+        use std::cell::OnceCell;
+        use windows::Win32::UI::Shell::{SHCreateThreadRef, SHGetThreadRef, SHSetThreadRef};
+        use windows::core::IUnknown;
+
+        thread_local! {
+            /// This thread's reference, with the count it keeps. Made once and kept: a copy may
+            /// hold on to it after the drag is over.
+            static REFERENCE: OnceCell<Option<IUnknown>> = const { OnceCell::new() };
+        }
+        // SAFETY: a plain query about this thread; fails when it has no reference.
+        let before = unsafe { SHGetThreadRef() }.ok();
+        REFERENCE.with(|reference| {
+            let reference = reference.get_or_init(|| {
+                let count: &'static mut i32 = Box::leak(Box::new(0));
+                let mut made = None;
+                // SAFETY: the count is never freed, so it outlives the reference; made is a valid
+                // out pointer.
+                unsafe { SHCreateThreadRef(count, &raw mut made) }.ok()?;
+                made
+            });
+            // Without it the drag still works, as it did: the drop just isn't in the background.
+            // SAFETY: a valid reference of this thread, which the thread-local keeps alive.
+            if let Err(err) = unsafe { SHSetThreadRef(reference.as_ref()) } {
+                log::info!("drag out: the drop can't go on in the background: {err}");
+            }
+        });
+        Self { before }
+    }
+}
+
+impl Drop for BackgroundDrop {
+    fn drop(&mut self) {
+        // SAFETY: puts back what this thread had before the drag, a valid reference or none.
+        let _ = unsafe { windows::Win32::UI::Shell::SHSetThreadRef(self.before.as_ref()) };
+    }
 }
 
 /// Reads the shell's own IDs of Recycle Bin `items`, so they can be dragged out to other programs
@@ -371,7 +438,7 @@ enum End {
 fn end_line(end: End, target: Option<&str>, effect: u32) -> String {
     match end {
         End::Dropped if effect == 0 => format!(
-            "drag out: dropped on {}, which refused it (no effect)",
+            "drag out: dropped on {}, no effect (it refused it, or moves the files itself)",
             target.unwrap_or("an unknown program")
         ),
         End::Dropped => format!(
@@ -979,7 +1046,8 @@ mod drag_tests {
         );
         assert_eq!(
             end_line(End::Dropped, None, 0),
-            "drag out: dropped on an unknown program, which refused it (no effect)"
+            "drag out: dropped on an unknown program, no effect (it refused it, or moves the files \
+             itself)"
         );
         assert_eq!(
             end_line(End::Escape, None, 0),
@@ -1124,6 +1192,26 @@ mod drag_tests {
             id_count(&network, ids).unwrap_or(0),
             0,
             "network paths stay plain"
+        );
+    }
+
+    /// #1583: File Explorer copies within the drop, with both programs waiting, unless the dragged
+    /// object says the copy can go on in the background.
+    #[test]
+    fn a_drop_can_go_on_in_the_background() {
+        use windows::Win32::UI::Shell::IDataObjectAsyncCapability;
+        use windows::core::Interface as _;
+        let tmp_dir = crate::windows::long_tempdir("arke-drag-async-");
+        let file = tmp_dir.path().join("a.txt");
+        std::fs::write(&file, "a").unwrap();
+        let _com = Com::init().unwrap();
+        let data = DragData::new(&[file]).unwrap();
+        let capability = data.object.cast::<IDataObjectAsyncCapability>().unwrap();
+        // SAFETY: a plain call on a valid object.
+        let background = unsafe { capability.GetAsyncMode() }.unwrap();
+        assert!(
+            background.as_bool(),
+            "the drop would hold up both programs until the files are copied"
         );
     }
 

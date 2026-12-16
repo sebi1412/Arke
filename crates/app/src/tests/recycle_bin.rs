@@ -253,6 +253,57 @@ fn the_newest_early_mark_takes_the_late_window(cx: &mut TestAppContext) {
     assert_eq!(ws.update(cx, |ws, _| ws.tab_views().count()), 3);
 }
 
+/// Ctrl+Z undoes the last file operation where no file list has the keyboard too: right after a
+/// restore on the Recycle Bin page, on Home and in the sidebar, whose folders can be deleted.
+#[gpui::test]
+fn ctrl_z_undoes_on_the_pages_and_in_the_sidebar(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    fs.insert_dir(r"C:\o", vec![file("a.txt", 1)]);
+    let shell = Arc::new(FakeShell::default());
+    let (ws, cx) = setup_workspace_with(cx, fs, Arc::clone(&shell), r"C:\o");
+    let view = ws.update(cx, |ws, _| ws.active_view().clone());
+    wait_until(cx, &view, "load", loaded(r"C:\o"));
+    let undoes = |cx: &mut VisualTestContext, name: &str| {
+        let op = crate::shell::FileOp::NewFolder {
+            parent: PathBuf::from(r"C:\o"),
+            name: name.to_owned(),
+        };
+        view.update(cx, |v, cx| {
+            v.run_op(op, crate::explorer::ops::OpFollowUp::default(), cx);
+        });
+        wait_until(cx, &view, "the folder made", |v| v.running.count() == 0);
+        cx.simulate_keystrokes("ctrl-z");
+        wait_until(cx, &view, "undone", |v| v.running.count() == 0);
+        let made = Path::new(r"C:\o").join(name);
+        assert_eq!(
+            std::mem::take(&mut *shell.undone.lock()),
+            [crate::shell::Undo::Remove(vec![made])],
+            "{name}"
+        );
+    };
+    undoes(cx, "in the list");
+    cx.simulate_keystrokes("f6");
+    undoes(cx, "in the sidebar");
+    // Nothing left to undo: every page says so, as the list does.
+    let says_so = |cx: &mut VisualTestContext, place: &str| {
+        view.update(cx, |v, _| v.notice.text = None);
+        cx.simulate_keystrokes("ctrl-z");
+        let said = t!("undo.nothing");
+        assert!(
+            screen::Screen::read(cx)
+                .with_role("Status")
+                .any(|n| n.label().contains(&*said)),
+            "{place}"
+        );
+    };
+    open_recycle(cx);
+    undoes(cx, "on the Recycle Bin page");
+    says_so(cx, "on the Recycle Bin page");
+    open_home(cx, false);
+    undoes(cx, "on Home");
+    says_so(cx, "on Home");
+}
+
 /// Recycle bin page lists items newest first. Restore doesn't ask; permanent delete and empty
 /// confirm first and cancel does nothing. The list refreshes afterwards, and neither listing nor
 /// operations run on the UI thread.

@@ -201,6 +201,8 @@ These come up often and are settled; [the reasons and what to use instead](docs/
   [where that stands](https://github.com/Koimsurai/Arke/discussions/1288).
 - **Run as administrator on its own.** Only the operation that needs it asks.
 - **Special support for a single program.**
+- **Windows' own context menu** in place of Arke's. Other programs' items are in Arke's menu too, all in
+  the first level if you like.
 - **Network access you didn't ask for**, or telemetry.
 - **A web browser** inside Arke.
 - **A setting for every preference**, or **anything that makes Arke slower**.

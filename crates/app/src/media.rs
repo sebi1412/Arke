@@ -41,7 +41,7 @@
 //!   [`MediaStore::want`] per list. The loaders are told when the frame ends, if that changed.
 
 use std::collections::{HashMap, HashSet};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -69,6 +69,8 @@ use crate::disk_turns::DiskTurns;
 use crate::explorer::Services;
 use crate::media_budget::{Decoded, Pins};
 use crate::shell::KnownFolder;
+
+mod cloud;
 
 /// System icon pixel size (the grid shows them at 64 px, the list at 16).
 pub(crate) const SYSTEM_ICON_SIZE: u32 = 64;
@@ -135,7 +137,7 @@ pub(crate) enum MediaKind {
     Preview,
     /// The thumbnail of an online-only cloud file (#1317), which reading would download: from
     /// Windows' thumbnail cache, or from OneDrive, which makes it from its server
-    /// (`Shell::cloud_thumbnail`). On the video thread, in the thumbnail host.
+    /// (`Shell::cloud_thumbnail`). On a thread of its own, in a thumbnail host (`media/cloud.rs`).
     Cloud,
 }
 
@@ -171,12 +173,6 @@ pub(crate) fn is_preview(image: &RenderImage) -> bool {
     let previews = PREVIEW_IMAGES.lock();
     !previews.is_empty() && previews.contains(&image.id)
 }
-
-/// Online-only cloud files found to have no thumbnail without downloading them this run
-/// ([`MediaKind::Cloud`]): their type's icon shows instead, and they aren't asked again. Not
-/// remembered across runs: Windows' cache fills as File Explorer shows them, or they get
-/// downloaded (then they are no longer online-only, and read as usual).
-static CLOUD_NONE: LazyLock<Mutex<HashSet<ThumbKey>>> = LazyLock::new(Mutex::default);
 
 /// File path plus mtime and size: an edited file gets a new key and never a stale thumbnail.
 /// Thumbnails also carry the size they are decoded at (one of [`SOURCE_SIZES`]).
@@ -368,7 +364,7 @@ impl MediaKey {
             && entry.is_cloud_placeholder()
             && let Some(key) = Self::at(path.clone(), &entry.as_downloaded(), thumbnail_px)
             && key.kind.is_picture()
-            && !CLOUD_NONE.lock().contains(&key.thumb_key())
+            && !cloud::has_none(&key.thumb_key())
         {
             return Some(Self {
                 kind: MediaKind::Cloud,
@@ -660,6 +656,8 @@ enum MediaEvent {
     /// The thumbnail host couldn't be asked: nothing is kept, so the item is asked again the next
     /// time it's wanted (by then the host may start).
     Unavailable(MediaKey),
+    /// A cloud thumbnail is on its way: asked for again after this long, if still wanted.
+    Later(MediaKey, Duration),
     LocalDisk(PathBuf, bool),
     /// Unix: the mount points, as read now.
     #[cfg(not(windows))]
@@ -712,11 +710,12 @@ pub(crate) struct MediaStore {
 }
 
 /// Drive root (`C:\`, the letter in capitals, so `c:\` and `\\?\C:\` share one probe); `None` for
-/// UNC or relative paths (never thumbnailed unless they are a network location, [`is_unc`]).
+/// UNC or relative paths (never thumbnailed unless they are a network location,
+/// [`arke_core::path::is_unc`]).
 #[cfg(windows)]
 pub(crate) fn drive_root(path: &Path) -> Option<PathBuf> {
     match path.components().next()? {
-        Component::Prefix(p) => match p.kind() {
+        std::path::Component::Prefix(p) => match p.kind() {
             std::path::Prefix::Disk(letter) | std::path::Prefix::VerbatimDisk(letter) => Some(
                 PathBuf::from(format!("{}:\\", char::from(letter.to_ascii_uppercase()))),
             ),
@@ -745,15 +744,6 @@ fn drive_seeks(root: &Path) -> bool {
     !cfg!(test) && crate::platform::sys::drive_seeks(root)
 }
 
-/// `\\server\share` or `\\?\UNC\server\share`: always a network location, no probe needed.
-fn is_unc(path: &Path) -> bool {
-    matches!(
-        path.components().next(),
-        Some(Component::Prefix(p))
-            if matches!(p.kind(), std::path::Prefix::UNC(..) | std::path::Prefix::VerbatimUNC(..))
-    )
-}
-
 /// Whether `dir`, on the volume `volume` (its drive root or mount point), is on a network
 /// location: a UNC path, or a volume the probe found not to be a local disk (a mapped network
 /// drive: `GetDriveTypeW` says remote; a mounted share). A volume not probed yet is not known to be
@@ -765,7 +755,8 @@ fn is_network_location(
 ) -> bool {
     match volume {
         Some(root) => local_disk.get(root) == Some(&false),
-        None => is_unc(dir),
+        // `\\server\share` or `\\?\UNC\server\share`: always one, no probe needed.
+        None => arke_core::path::is_unc(dir),
     }
 }
 
@@ -1200,11 +1191,9 @@ fn recolored(image: &RenderImage) -> Option<Arc<RenderImage>> {
 }
 
 /// The loader of pictures the system's thumbnail providers make in the thumbnail host: videos'
-/// frames and audio's covers ([`MediaKind::Video`]), and online-only files' cloud thumbnails
-/// ([`MediaKind::Cloud`]).
+/// frames and audio's covers ([`MediaKind::Video`]). One at a time: the host makes them one by one
+/// anyway.
 fn video_loader(
-    name: &'static str,
-    workers: usize,
     services: &Services,
     tx: &flume::Sender<MediaEvent>,
     turns: &Arc<DiskTurns>,
@@ -1220,19 +1209,19 @@ fn video_loader(
     // and a broken file stays broken). A changed file has a new key. Not when the host couldn't
     // be asked at all: that's not the file's doing.
     let failed: Arc<parking_lot::Mutex<HashSet<ThumbKey>>> = Arc::default();
-    Loader::new(name, workers, move |key: &MediaKey| {
+    Loader::new("video-thumbnail", 1, move |key: &MediaKey| {
         let thumb_key = key.thumb_key();
         let thumb = if failed.lock().contains(&thumb_key) {
             None
-        } else if is_ts_path(&key.path)
+        } else if (is_ts_path(&key.path) || is_mod_path(&key.path))
             && !is_ts_stream(fs.as_ref(), &key.path, key.modified, key.size)
         {
-            // TypeScript, not a recording: Windows isn't asked.
+            // TypeScript, not a recording, or a `.mod` that isn't a video (a Go module file, any
+            // text): Windows isn't asked.
             failed.lock().insert(thumb_key);
             None
         } else {
             let mut unavailable = false;
-            let cloud = key.kind == MediaKind::Cloud;
             let made = thumb_cache().load(&thumb_key, || {
                 // Elsewhere a thumbnailer of the desktop's reads the file here: on a disk that
                 // seeks, in its turn, as the pictures are read.
@@ -1240,31 +1229,22 @@ fn video_loader(
                 let turn = turns.turn(&key.path);
                 #[cfg(not(windows))]
                 let _turn = turn.as_ref().map(|turn| turn.lock());
-                let asked = if cloud {
-                    shell.cloud_thumbnail(&key.path, key.px.max(1))
-                } else {
-                    shell.video_thumbnail(&key.path, key.px.max(1))
-                };
-                asked.unwrap_or_else(|_| {
-                    unavailable = true;
-                    None
-                })
+                shell
+                    .video_thumbnail(&key.path, key.px.max(1))
+                    .unwrap_or_else(|_| {
+                        unavailable = true;
+                        None
+                    })
             });
             if unavailable {
                 let _ = tx.send(MediaEvent::Unavailable(key.clone()));
                 return;
             }
             if made.is_none() {
-                failed.lock().insert(thumb_key.clone());
-                if cloud {
-                    // Its type's icon from now on, this run: not "no preview" for good, since
-                    // once downloaded it is read as any file.
-                    CLOUD_NONE.lock().insert(thumb_key);
-                } else {
-                    // A type with a registered provider that made none for this file goes back
-                    // to its type icon.
-                    remember_no_preview(key);
-                }
+                failed.lock().insert(thumb_key);
+                // A type with a registered provider that made none for this file goes back to its
+                // type icon.
+                remember_no_preview(key);
             }
             made
         };
@@ -1406,12 +1386,8 @@ impl MediaStore {
                 let _ = tx.send(MediaEvent::Loaded(key.clone(), icon));
             })
         };
-        // One at a time: the host makes them one by one anyway.
-        let videos = video_loader("video-thumbnail", 1, &services, &tx, &turns);
-        // Online-only files apart, a few at once: one OneDrive has no thumbnail of yet in the
-        // cache is waited for (about a second) while it fetches it, which mustn't hold up the
-        // videos on the disk, nor the next online-only files (their waits overlap).
-        let clouds = video_loader("cloud-thumbnail", 4, &services, &tx, &turns);
+        let videos = video_loader(&services, &tx, &turns);
+        let clouds = cloud::loader(&services, &tx);
         let pdfs = {
             let shell = Arc::clone(&services.shell);
             #[cfg(not(windows))]
@@ -1553,7 +1529,9 @@ impl MediaStore {
                 }
                 // A preview made while its photo's thumbnail came (from the cache) is no use.
                 let late = key.kind == MediaKind::Preview && self.decoded.contains(&key.photo());
-                if !late {
+                // A cloud file without one is only set aside for a while (`media/cloud.rs`).
+                let aside = key.kind == MediaKind::Cloud && thumb.is_none();
+                if !late && !aside {
                     self.drop_preview(&key, cx);
                     self.insert(key, thumb);
                     self.evict(cx);
@@ -1574,6 +1552,17 @@ impl MediaStore {
                 }
                 // Asked again when the next frame ends.
                 self.resend = true;
+            }
+            MediaEvent::Later(key, wait) => {
+                // Not acknowledged until then, so the loader leaves it alone.
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(wait).await;
+                    let _ = this.update(cx, |this, cx| {
+                        this.handle(MediaEvent::Unavailable(key), cx);
+                    });
+                })
+                .detach();
+                return;
             }
             MediaEvent::LocalDisk(root, local) => {
                 self.local_pending.remove(&root);
@@ -1804,6 +1793,41 @@ impl MediaStore {
         }
     }
 
+    /// Windows: drives came or went. What each drive letter seen so far is gets asked again,
+    /// since the letter may be another disk now: a USB disk plugged in where there was none, or
+    /// one still mounting when first asked, had no thumbnails until Arke restarted (#1380). Each
+    /// keeps what it had until the answer comes, so nothing shown blinks.
+    #[cfg(windows)]
+    pub(crate) fn drives_changed(cx: &mut App) {
+        if let Some(store) = Self::existing(cx) {
+            store.update(cx, |store, _| store.recheck_drives());
+        }
+    }
+
+    #[cfg(windows)]
+    fn recheck_drives(&mut self) {
+        let roots: Vec<PathBuf> = (self.local_disk.keys())
+            .filter(|root| !self.local_pending.contains(*root))
+            .cloned()
+            .collect();
+        if roots.is_empty() {
+            return;
+        }
+        self.local_pending.extend(roots.iter().cloned());
+        let shell = Arc::clone(&self.services.shell);
+        let turns = Arc::clone(&self.turns);
+        let tx = self.tx.clone();
+        crate::platform::spawn_thread("local-disk", move || {
+            for root in roots {
+                let local = shell.is_local_disk(&root);
+                if local {
+                    drop(turns.turn(&root));
+                }
+                let _ = tx.send(MediaEvent::LocalDisk(root, local));
+            }
+        });
+    }
+
     /// Whether this folder can get thumbnails and system icons. The first time a drive is seen this
     /// returns false, and a redraw follows once the background check finishes (drives are never
     /// probed on the UI thread).
@@ -1994,8 +2018,15 @@ fn is_ts_path(path: &Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("ts"))
 }
 
-/// Whether the `.ts` file at `path` (as listed: `modified`, `size`) is a recording, read and
-/// remembered by [`sniffed_kind`] so the preview and Quick Look know it too. Background thread.
+/// Whether `path` ends in `.mod` (any case): a video only if its content says so (#1607).
+fn is_mod_path(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("mod"))
+}
+
+/// Whether the `.ts` or `.mod` file at `path` (as listed: `modified`, `size`) is a recording, read
+/// and remembered by [`sniffed_kind`] so the preview and Quick Look know it too. Background
+/// thread.
 fn is_ts_stream(
     fs: &dyn arke_core::Fs,
     path: &Path,
@@ -2292,7 +2323,8 @@ mod folder_picture_tests {
 
 #[cfg(all(test, windows))]
 mod network_location_tests {
-    use super::{drive_root, is_unc};
+    use super::drive_root;
+    use arke_core::path::is_unc;
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
 

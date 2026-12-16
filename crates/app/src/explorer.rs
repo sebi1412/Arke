@@ -22,9 +22,7 @@ use gpui::{
 
 mod menu;
 #[cfg(test)]
-pub(crate) use menu::{
-    ContextMenu as ContextMenuForTest, MenuCommand, MenuEntry as MenuEntryForTest,
-};
+pub(crate) use menu::{ContextMenu as ContextMenuForTest, MenuEntry as MenuEntryForTest};
 mod asked_sizes;
 mod bar_layout;
 mod checks;
@@ -34,6 +32,7 @@ mod compare;
 mod confirm;
 mod conflict_dialog;
 mod conflicts;
+mod copying;
 mod details;
 mod dimensions;
 mod dnd;
@@ -41,6 +40,8 @@ mod dnd;
 pub(crate) mod drop_policy;
 pub(crate) mod elevate;
 mod events;
+mod extract_undo;
+mod favorite_ops;
 mod filters;
 mod flow;
 mod fold;
@@ -64,6 +65,7 @@ mod path_edit;
 pub(crate) mod photos;
 mod preview;
 mod refresh_flash;
+pub(crate) mod restore_undo;
 #[cfg(test)]
 pub(crate) use refresh_flash::TINT as REFRESH_TINT;
 pub(crate) mod scope;
@@ -74,7 +76,7 @@ mod selection;
 mod selection_totals;
 mod shelf_ops;
 pub(crate) mod similar;
-mod sizes;
+pub(crate) mod sizes;
 mod sort_filter;
 mod sortopts;
 mod status_chip;
@@ -83,7 +85,7 @@ mod toolbar;
 mod top_bar;
 mod tree;
 #[cfg(test)]
-pub(crate) use sizes::FolderSize;
+pub(crate) use sizes::{FolderSize, outdate as outdate_sizes};
 mod view;
 mod viewopts;
 
@@ -104,8 +106,9 @@ pub(crate) use menu::{
 };
 // The access keys of those menus, drawn and told as the file list's menu does.
 pub(crate) use menu::{Cues, access_key_text, access_text, assign_access};
-// Their submenus, which are the file list's menu's.
-pub(crate) use menu::{SideMenu, SideRow, SideRows, submenu_chevron};
+// The menus of folders and files outside the file list, and the submenus of the window's own
+// menus, which are the file list's menu's.
+pub(crate) use menu::{MenuCommand, PlaceMenu, SideMenu, SideRow, glyph_for, submenu_chevron};
 #[cfg(test)]
 pub(crate) use preview::VideoShown;
 #[cfg(test)]
@@ -120,6 +123,8 @@ pub(crate) use top_bar::{
 // The confirmation's keys, which the Recycle Bin's confirmation uses too (#844).
 pub(crate) use bar_layout::edit_layout_button;
 pub(crate) use confirm::{ConfirmButton, ConfirmKeys, confirm_keys};
+// What the Properties window asks before and after a rename, as the list does.
+pub(crate) use confirm::{admin_item, extension_changed};
 pub(crate) use conflicts::Answers;
 #[cfg(test)]
 pub(crate) use conflicts::Choice;
@@ -135,7 +140,10 @@ pub(crate) use view::buttons::{caption_buttons, ghost_button, ghost_button_signa
 pub(crate) use view::cells::RENAME_MAX_LINES;
 pub(crate) use view::cells::date_cell;
 pub(crate) use view::cells::location_box;
+pub(crate) use view::cells::shown_file_name;
 pub(crate) use view::cells::{entry_icon, entry_visual, kind_icon, path_icon, typed_icon};
+#[cfg(test)]
+pub(crate) use view::decor::drawn;
 #[cfg(test)]
 pub(crate) use view::list::grid_columns;
 pub(crate) use view::toasts::{error_toast_keyed, toast_width};
@@ -455,6 +463,12 @@ pub(crate) enum AppEvent {
     ConflictAsk(Box<conflicts::Ask>),
     /// Status bar message (Ok) or error (Err), already as display text.
     Notice(Result<String, String>),
+    /// Items made by something other than a file operation (its name's locale key), recorded for
+    /// Ctrl+Z.
+    Made {
+        verb: &'static str,
+        items: Vec<PathBuf>,
+    },
     /// Open this folder in Arke (e.g. a shortcut to a folder).
     OpenFolder(PathBuf),
     /// Where the folder shortcut just opened leads; `token` is the pane's `retry_token` when it was
@@ -493,6 +507,7 @@ pub(crate) enum AppEvent {
         job: u64,
         result: Result<arke_core::archive::ExtractSummary, arke_core::archive::ArchiveError>,
         folder: Option<String>,
+        undo: extract_undo::ExtractUndo,
     },
     /// The queued extraction or compression with this id was cancelled before it started.
     ArchiveJobDropped(u64),
@@ -572,12 +587,12 @@ pub(crate) enum AppEvent {
     },
     /// The shell hints that the items of this folder changed (`explorer/cloud.rs`).
     CloudFolderHint(PathBuf),
-    /// Which of the items `checked` of `dir` (the flag: a folder) are still uploading, or hold
-    /// something uploading (#619, `explorer/cloud.rs`).
+    /// What the sync client says of the items `checked` of `dir` (the flag: a folder) beyond their
+    /// attributes: still uploading, or holding something online-only (#619, `explorer/cloud.rs`).
     CloudItems {
         dir: PathBuf,
         checked: Vec<(Arc<str>, bool)>,
-        pending: Vec<Arc<str>>,
+        found: Vec<(Arc<str>, arke_core::entry::CloudSync)>,
     },
     /// Listing the folder shown as `generation` (at `version`) again finished; `changed`: items
     /// came or went.
@@ -764,8 +779,9 @@ pub(crate) enum ExplorerEvent {
         back: bool,
         position: gpui::Point<Pixels>,
     },
-    /// This row of a submenu of the window's own menu was picked (`menu/side.rs`).
-    SideMenu(usize),
+    /// This row of a menu of a place, or of a submenu of one of the window's own menus, was picked
+    /// (`menu/side.rs`).
+    SideMenu(MenuCommand),
 }
 
 /// Where this `Explorer` sits in its tab. Set by `Workspace` before every render.
@@ -791,6 +807,8 @@ pub(crate) struct PaneInfo {
     pub(crate) preview_host: Option<SharedPreview>,
     /// Dual pane: synchronized browsing is on for this tab.
     pub(crate) synced: bool,
+    /// Dual pane: synchronized browsing can be turned on (a pinned tab has none).
+    pub(crate) syncable: bool,
     /// Dual pane: the folders are being compared.
     pub(crate) comparing: bool,
     /// Dual pane: the sync and compare toggles go in this pane's context bar. They act on the
@@ -809,6 +827,7 @@ impl Default for PaneInfo {
             trailing: false,
             preview_host: None,
             synced: false,
+            syncable: false,
             comparing: false,
             pair_toggles: false,
         }
@@ -1243,6 +1262,8 @@ impl DisplayPrefs {
 struct Press {
     /// The left press landed on an item, so the list's own handler doesn't start a marquee.
     row: bool,
+    /// When the last left press landed on the list's empty space, if it did.
+    empty_at: Option<Instant>,
     /// The last press landed on this item's name (set by the name, read by the item's handler,
     /// which runs after it).
     name: Option<usize>,
@@ -1267,6 +1288,23 @@ struct Press {
     /// Single-click mode, point to select: the item the pointer rests on (row, name) and the
     /// timer that selects it when the system hover time has passed (#46).
     hover_pick: Option<(usize, Arc<str>, Task<()>)>,
+}
+
+impl Press {
+    /// A left press reached the list (`double`: the system counts it as a double click's second):
+    /// whether it is a double click on empty space, with both presses there. The first one may
+    /// have been on something that went away with it: Retry, which reads the folder again
+    /// (#1675), a notice's Close, or a folder opened with one click.
+    fn twice_on_empty(&mut self, double: bool) -> bool {
+        /// Longer than any double click: only tells the press just before from an older one.
+        const JUST_NOW: Duration = Duration::from_secs(1);
+        let before = self.empty_at.take();
+        if self.row {
+            return false;
+        }
+        self.empty_at = Some(Instant::now());
+        double && before.is_some_and(|at| at.elapsed() < JUST_NOW)
+    }
 }
 
 /// Path for messages: only the last two components (`…\Projects\Reports`), since a full path crowds
@@ -1349,9 +1387,10 @@ impl Explorer {
         ];
         // The rest of the shared state the list draws from: the progress center (start, finish,
         // the periodic poll: the top bar's ring and overlay), Undo and Redo, the items cut to the
-        // clipboard (drawn faded) and the column widths, which a drag in any window changes.
+        // clipboard (drawn faded), the column widths, which a drag in any window changes, and
+        // folder sizes another tab found out of date.
         subscriptions.extend(crate::redraw::follow(
-            Stores::OPS | Stores::UNDO | Stores::CUT | Stores::PREFS,
+            Stores::OPS | Stores::UNDO | Stores::CUT | Stores::PREFS | Stores::SIZES,
             cx,
         ));
 
@@ -1668,14 +1707,15 @@ impl Explorer {
         })
     }
 
-    /// Whether `dir` is a network location left unread because "Thumbnails on network locations"
-    /// is off: its pictures will never get a thumbnail, so a view that leaves a blank tile for a
-    /// picture still to load shows the type's icon and the name instead. Not for a drive that
-    /// isn't probed yet (a local disk is one for a moment: its pictures are loading).
+    /// Whether `dir` is left unread: a server (never read, whatever the setting: it would download
+    /// every picture), or a network location while "Thumbnails on network locations" is off. Its
+    /// pictures will never get a thumbnail, so a view that leaves a blank tile for a picture
+    /// still to load shows the type's icon and the name instead. Not for a drive that isn't
+    /// probed yet (a local disk is one for a moment: its pictures are loading).
     pub(super) fn network_unread(&self, dir: &Path, cx: &mut Context<Self>) -> bool {
-        !self.display.network_thumbnails
-            && !arke_core::remote::is_remote(dir)
-            && self.media.update(cx, |m, _| m.known_remote(dir))
+        arke_core::remote::is_remote(dir)
+            || (!self.display.network_thumbnails
+                && self.media.update(cx, |m, _| m.known_remote(dir)))
     }
 }
 

@@ -49,21 +49,17 @@ impl Workspace {
                 } else {
                     self.tree_menu(path, *depth, cx)
                 };
-                self.open_sidebar_menu(*position, menu, cx);
+                self.open_folder_menu(*position, menu, false, window, cx);
             }
         }
     }
 
     /// Opens a file with its program, on a background thread, and remembers it for search: a
-    /// recent file on Home, a favorite file in the sidebar (#348).
+    /// recent file on Home, a favorite file in the sidebar (#348). The shown tab says why when it
+    /// can't be opened.
     pub(in crate::workspace) fn open_with_shell(&self, path: PathBuf, cx: &mut Context<Self>) {
-        crate::search_history::SearchHistory::record(&path, false, cx);
-        let shell = Arc::clone(&self.services.shell);
-        crate::explorer::spawn_thread("home-open", move || {
-            if let Err(err) = shell.open(&path, None) {
-                log::info!("cannot open {}: {err}", path.display());
-            }
-        });
+        self.active_view()
+            .update(cx, |e, cx| e.open_file_elsewhere(path, cx));
     }
 
     /// Removes a saved remote location, and its saved password unless another saved location
@@ -130,40 +126,55 @@ impl Workspace {
                 self.active_view()
                     .update(cx, |e, cx| e.put_paths_on_clipboard(vec![path], cx));
             }
+            SidebarAction::CutItem(path) => {
+                self.active_view()
+                    .update(cx, |e, cx| e.cut_folder(path, cx));
+            }
+            SidebarAction::PasteInto(path) => {
+                self.active_view()
+                    .update(cx, |e, cx| e.paste_into(path, cx));
+            }
+            SidebarAction::RenameFolder(path) => self.start_folder_rename(&path, window, cx),
+            // Asked about, recycled and undone as the list's Delete is.
+            SidebarAction::DeleteFolder { path, forever } => {
+                self.active_view().update(cx, |e, cx| {
+                    e.delete_dropped(vec![path], !forever, window, cx);
+                });
+            }
             SidebarAction::Properties(path, folder) => {
                 self.active_view()
                     .update(cx, |e, cx| e.open_properties(vec![(path, folder)], cx));
             }
             SidebarAction::OpenTerminal(path) => {
-                let shell = Arc::clone(&self.services.shell);
-                crate::explorer::spawn_thread("terminal", move || {
-                    if let Err(e) = shell.open_terminal(&path) {
-                        log::info!("terminal at {}: {e}", path.display());
-                    }
-                });
+                self.active_view().read(cx).open_terminal(&[(path, true)]);
             }
             SidebarAction::OpenInExplorer(path) => {
-                let shell = Arc::clone(&self.services.shell);
-                crate::explorer::spawn_thread("reveal", move || {
-                    let _ = shell.reveal_in_explorer(&path, false);
-                });
+                self.active_view()
+                    .read(cx)
+                    .ask_shell("reveal", move |shell| {
+                        shell
+                            .reveal_in_explorer(&path, false)
+                            .map_err(|e| t!("error.reveal_failed", error = e).into_owned())
+                    });
             }
             SidebarAction::FormatDrive(path) => {
-                let shell = Arc::clone(&self.services.shell);
-                let owner = crate::explorer::Explorer::owner_from(window);
-                crate::explorer::spawn_thread("format", move || {
-                    if let Err(e) = shell.format_drive(&path, owner) {
-                        log::info!("format {}: {e}", path.display());
-                    }
-                });
+                let owner = Explorer::owner_from(window);
+                // Its reasons are whole sentences.
+                self.active_view()
+                    .read(cx)
+                    .ask_shell("format", move |shell| {
+                        shell.format_drive(&path, owner).map_err(|e| e.to_string())
+                    });
             }
             SidebarAction::DiskCleanup(path) => {
-                let shell = Arc::clone(&self.services.shell);
-                crate::explorer::spawn_thread("cleanup", move || {
-                    if let Err(e) = shell.disk_cleanup(&path) {
-                        log::info!("disk cleanup {}: {e}", path.display());
-                    }
-                });
+                self.active_view()
+                    .read(cx)
+                    .ask_shell("cleanup", move |shell| {
+                        shell.disk_cleanup(&path).map_err(|e| {
+                            let name = t!("menu.disk_cleanup");
+                            t!("error.open_failed", name = name, error = e).into_owned()
+                        })
+                    });
             }
             SidebarAction::OpenInNewTab(path) => {
                 let at = self.tabs.len();
@@ -200,6 +211,23 @@ impl Workspace {
                         e.notice.text = Some(t!("sidebar.pinned_to_list").into_owned());
                         cx.notify();
                     });
+                }
+            }
+            SidebarAction::TogglePinFile(path) => {
+                let settings = &SettingsStore::global(cx).read(cx).settings;
+                if settings.is_favorite_file(&path) {
+                    // With Undo on the toast, as for a folder above.
+                    self.remove_favorite(&path, cx);
+                } else {
+                    SettingsStore::global(cx).update(cx, |s, cx| {
+                        s.update(
+                            |st| {
+                                st.pin_file(&path);
+                            },
+                            cx,
+                        );
+                    });
+                    crate::workspace::flash_pin(path);
                 }
             }
             SidebarAction::MoveToList(path) => {

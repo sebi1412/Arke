@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use gpui::App;
 
 use crate::explorer::Services;
+use crate::global_search::GlobalSearch;
 use crate::open_request::{answer_taken_over, note_open_by, open_fresh};
 use crate::{
     explorer, media, paths, platform, remote_shell, settings, theme, update, update_route,
@@ -29,10 +30,18 @@ pub(crate) fn follow_drive_removals(cx: &mut App, remotes: Arc<arke_remote::Remo
                     cx.update(|cx| workspace::leave_drive_everywhere(&drive, cx));
                 }
                 platform::DriveEvent::Changed => {
-                    // Unix: thumbnails go by mount point, read again.
+                    // Unix: thumbnails go by mount point, read again. Windows: by drive letter,
+                    // each asked again (#1380).
                     #[cfg(not(windows))]
                     cx.update(media::MediaStore::mounts_changed);
+                    #[cfg(windows)]
+                    cx.update(media::MediaStore::drives_changed);
                     cx.update(workspace::reload_places_everywhere);
+                    cx.update(|cx| {
+                        if let Some(global) = GlobalSearch::global(cx) {
+                            global.read(cx).drives_changed();
+                        }
+                    });
                 }
                 platform::DriveEvent::Phones => {
                     let remotes = Arc::clone(&remotes);

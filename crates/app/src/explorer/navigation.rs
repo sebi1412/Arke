@@ -557,15 +557,16 @@ impl Explorer {
         }
     }
 
-    /// The folder `from` was renamed to `to` (here, or in another program): a pane showing it, or
-    /// something under it, follows to the new path, and so do its Back and Forward entries.
+    /// Folders were renamed (here, or in another program): a pane showing one, or something under
+    /// it, follows to the new path, and so do its Back and Forward entries.
     /// A folder that was deleted sends no such notice and keeps today's error page.
-    pub(crate) fn follow_rename(&mut self, from: &Path, to: &Path, cx: &mut Context<Self>) {
-        self.history.rebase(|folder| rebased_path(folder, from, to));
-        let Some(new) = self
-            .display_path()
-            .and_then(|shown| rebased_path(shown, from, to))
-        else {
+    pub(crate) fn follow_renames(
+        &mut self,
+        renames: &crate::workspace::Renames,
+        cx: &mut Context<Self>,
+    ) {
+        self.history.rebase(|folder| renames.rebased(folder));
+        let Some(new) = self.display_path().and_then(|shown| renames.rebased(shown)) else {
             return;
         };
         // A listing under way goes on to the new path as it was asked for; a folder shown (or
@@ -928,24 +929,6 @@ fn is_drive_root(path: &Path) -> bool {
         path.components().next(),
         Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
     ) && path.parent().is_none()
-}
-
-/// `path` after the folder `from` became `to`: `Some` when `path` is `from` or under it. Local
-/// paths only (a server's folders are renamed through the server).
-pub(crate) fn rebased_path(path: &Path, from: &Path, to: &Path) -> Option<PathBuf> {
-    if arke_core::remote::is_remote(path) || arke_core::remote::is_remote(from) {
-        return None;
-    }
-    let ancestor = path.ancestors().find(|a| same_folder(a, from))?;
-    let rest: PathBuf = path
-        .components()
-        .skip(ancestor.components().count())
-        .collect();
-    Some(if rest.as_os_str().is_empty() {
-        to.to_path_buf()
-    } else {
-        to.join(rest)
-    })
 }
 
 /// Tab title for a path: its last component, the share name of a UNC root

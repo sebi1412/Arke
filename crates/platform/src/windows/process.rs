@@ -14,7 +14,8 @@ use windows::Win32::System::Memory::{
 use windows::Win32::System::ProcessStatus::K32EmptyWorkingSet;
 use windows::Win32::System::Threading::GetCurrentProcess;
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, EnumWindows, GetWindowThreadProcessId, IsWindowVisible,
+    AllowSetForegroundWindow, EnumWindows, GetForegroundWindow, GetWindowThreadProcessId, IsIconic,
+    IsWindowVisible,
 };
 use windows::core::{BOOL, Owned};
 
@@ -48,6 +49,19 @@ pub fn allow_foreground(pid: u32) {
     // instead of in front, and there is nothing else to try.
     // SAFETY: plain Win32 call taking the process's PID.
     let _ = unsafe { AllowSetForegroundWindow(pid) };
+}
+
+/// Whether the window in front on the desktop is one of this process's, and can be seen. A window
+/// minimized with nothing to take its place stays the thread's active one, and at times the
+/// foreground one.
+pub fn owns_foreground() -> bool {
+    // SAFETY: nothing is passed; the result is only compared and asked about.
+    let front = unsafe { GetForegroundWindow() };
+    let mut pid = 0;
+    // SAFETY: pid is a valid out pointer; a window that is gone (or none) leaves it 0.
+    unsafe { GetWindowThreadProcessId(front, Some(&raw mut pid)) };
+    // SAFETY: as above.
+    pid == std::process::id() && !unsafe { IsIconic(front) }.as_bool()
 }
 
 /// Keeps this process's standard input and output to itself: programs started from here don't

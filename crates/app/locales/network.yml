@@ -580,6 +580,18 @@ net.need_key:
   fr: "Saisissez le chemin de votre fichier de clé privée"
   ko: "개인 키 파일의 경로를 입력하세요"
   th: "ป้อนพาธของไฟล์คีย์ส่วนตัวของคุณ"
+net.not_remembered:
+  en: "Connected, but Windows did not save the credentials (error %{code})"
+  zh-TW: "已連線，但 Windows 沒有儲存認證（錯誤 %{code}）"
+  zh-CN: "已连接，但 Windows 没有保存凭据（错误 %{code}）"
+  de: "Verbunden, aber Windows hat die Anmeldedaten nicht gespeichert (Fehler %{code})"
+  es: "Conectado, pero Windows no guardó las credenciales (error %{code})"
+  pt-BR: "Conectado, mas o Windows não salvou as credenciais (erro %{code})"
+  ja: "接続しましたが、Windows が資格情報を保存しませんでした (エラー %{code})"
+  ru: "Подключено, но Windows не сохранила учётные данные (ошибка %{code})"
+  fr: "Connecté, mais Windows n'a pas enregistré les identifiants (erreur %{code})"
+  ko: "연결되었지만 Windows가 자격 증명을 저장하지 못했습니다 (오류 %{code})"
+  th: "เชื่อมต่อแล้ว แต่ Windows ไม่ได้บันทึกข้อมูลรับรอง (ข้อผิดพลาด %{code})"
 net.key_pick_title:
   en: Choose your private key file
   zh-TW: 選擇私密金鑰檔

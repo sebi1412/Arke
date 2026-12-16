@@ -283,6 +283,7 @@ impl Explorer {
             self.menu_left(&MenuLeft, window, cx);
             return;
         }
+        log::info!("menu closes: Esc");
         self.close_menu(window, cx);
     }
 

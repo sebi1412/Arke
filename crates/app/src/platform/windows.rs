@@ -61,8 +61,8 @@ pub(crate) use arke_platform::windows::{long_tempdir, set_file_times};
 
 use crate::shell::WindowRef;
 use crate::shell::{
-    ClipboardFiles, CloudPin, FileOp, KnownFolder, OpOutcome, Place, PlaceKind, RegionalPart,
-    Shell, ShellError,
+    ClipboardFiles, CloudPin, CloudThumb, FileOp, KnownFolder, OpOutcome, Place, PlaceKind,
+    RegionalPart, Shell, ShellError,
 };
 
 const DRIVE_REMOVABLE: u32 = 2;
@@ -1628,34 +1628,27 @@ impl Shell for WinShell {
             .map_err(|e| ShellError::Host(e.to_string()))
     }
 
-    fn cloud_thumbnail(
-        &self,
-        path: &Path,
-        max_side: u32,
-    ) -> Result<Option<arke_core::thumbs::Thumbnail>, ShellError> {
+    fn cloud_thumbnail(&self, path: &Path, max_side: u32) -> Result<CloudThumb, ShellError> {
+        static LOGGED: arke_core::once::Seen = arke_core::once::Seen::new();
         debug_assert!(!arke_core::fs::is_ui_thread());
         // OneDrive makes an online-only file's thumbnail from its server, as File Explorer shows
-        // it; other sync clients may download the whole file to make one, so for theirs only what
+        // it (asked 2026-12: about a second for a file not seen before, which stays online-only);
+        // other sync clients may download the whole file to make one, so for theirs only what
         // the thumbnail cache already holds.
-        let host = |e: crate::thumb_host::HostError| ShellError::Host(e.to_string());
-        if !in_onedrive(path) {
-            return crate::thumb_host::cached_thumbnail(path, max_side).map_err(host);
+        let onedrive = in_onedrive(path);
+        if LOGGED.first(if onedrive { "asked" } else { "cached" }) {
+            let from = if onedrive {
+                "OneDrive"
+            } else {
+                "Windows' thumbnail cache alone (not in a OneDrive folder)"
+            };
+            log::info!(
+                "cloud thumbnail: {} and its like from {from}",
+                path.display()
+            );
         }
-        if let Some(thumb) = crate::thumb_host::video_thumbnail(path, max_side).map_err(host)? {
-            return Ok(Some(thumb));
-        }
-        // One not in the cache yet: OneDrive can't hand it over at once (0x8004B205, the file
-        // isn't here) but fetches it from its server into the cache, about a second later on a
-        // 2026-12 test, the file staying online-only. Looked for there a few times.
-        for _ in 0..8 {
-            std::thread::sleep(std::time::Duration::from_millis(250));
-            if let Some(thumb) =
-                crate::thumb_host::cached_thumbnail(path, max_side).map_err(host)?
-            {
-                return Ok(Some(thumb));
-            }
-        }
-        Ok(None)
+        crate::thumb_host::cloud_thumbnail(path, max_side, !onedrive)
+            .map_err(|e| ShellError::Host(e.to_string()))
     }
 
     fn media_details(
@@ -1706,6 +1699,16 @@ impl Shell for WinShell {
     ) -> Result<(), ShellError> {
         debug_assert!(!arke_core::fs::is_ui_thread());
         crate::shell_host::invoke(session, id, client_point, owner)
+    }
+
+    fn share(
+        &self,
+        files: Vec<PathBuf>,
+        title: &str,
+        owner: Option<WindowRef>,
+    ) -> Result<(), ShellError> {
+        let owner = owner.ok_or(ShellError::Unsupported)?;
+        arke_platform::windows::share::share(files, title, owner).map_err(ShellError::from)
     }
 
     fn release_shell_menu(&self, session: u64) {
@@ -2533,7 +2536,7 @@ impl Shell for WinShell {
         update_pinned_shortcuts()
     }
 
-    fn net_connect(&self, request: &crate::shell::NetConnect) -> Result<(), ShellError> {
+    fn net_connect(&self, request: &crate::shell::NetConnect) -> Result<Option<u32>, ShellError> {
         debug_assert!(!arke_core::fs::is_ui_thread());
         Ok(crate::platform::windows::net::connect(request)?)
     }
@@ -2590,12 +2593,12 @@ impl Shell for WinShell {
         crate::platform::windows::cloud::verify(dir, plain)
     }
 
-    fn cloud_pending_items(
+    fn cloud_item_states(
         &self,
         dir: &Path,
         items: &[(std::sync::Arc<str>, bool)],
-    ) -> Vec<std::sync::Arc<str>> {
-        crate::platform::windows::cloud::pending_items(dir, items)
+    ) -> Vec<(std::sync::Arc<str>, arke_core::entry::CloudSync)> {
+        crate::platform::windows::cloud::item_states(dir, items)
     }
 
     fn folder_visit(&self, slot: u64, visit: Option<crate::shell::FolderVisit>) {
@@ -2604,6 +2607,10 @@ impl Shell for WinShell {
 
     fn folder_revisit(&self, slot: u64) {
         crate::platform::windows::folder_visit::revisit(slot);
+    }
+
+    fn beep(&self) {
+        arke_platform::windows::beep();
     }
 
     fn decode_ansi(&self, bytes: &[u8]) -> String {
@@ -3534,8 +3541,7 @@ fn cloud_roots() -> Vec<crate::cloud_places::SyncRoot> {
     let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
     let read = || -> windows::core::Result<Vec<crate::cloud_places::SyncRoot>> {
         let roots = StorageProviderSyncRootManager::GetCurrentSyncRoots()?;
-        let mut out = Vec::new();
-        for ix in 0..roots.Size()? {
+        let one = |ix: u32| -> windows::core::Result<crate::cloud_places::SyncRoot> {
             let root = roots.GetAt(ix)?;
             let path = PathBuf::from(root.Path()?.cast::<IStorageItem>()?.Path()?.to_string());
             let name = root.DisplayNameResource()?.to_string();
@@ -3545,18 +3551,13 @@ fn cloud_roots() -> Vec<crate::cloud_places::SyncRoot> {
             let label = crate::cloud_places::root_label(&name, folder);
             let id = root.Id()?.to_string();
             let provider = id.split('!').next().unwrap_or_default().to_owned();
-            if !out
-                .iter()
-                .any(|r: &crate::cloud_places::SyncRoot| r.path == path)
-            {
-                out.push(crate::cloud_places::SyncRoot {
-                    provider,
-                    label,
-                    path,
-                });
-            }
-        }
-        Ok(out)
+            Ok(crate::cloud_places::SyncRoot {
+                provider,
+                label,
+                path,
+            })
+        };
+        Ok(crate::cloud_places::gather((0..roots.Size()?).map(one)))
     };
     let roots = read().unwrap_or_default();
     if com.is_ok() {

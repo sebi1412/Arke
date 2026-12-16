@@ -164,7 +164,8 @@ pub(super) fn is_markdown(path: &Path) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("md") || e.eq_ignore_ascii_case("markdown"))
 }
 
-/// List a folder: folders first, natural name order, at most [`FOLDER_ITEMS`] entries.
+/// List a folder: folders first, natural name order, at most [`FOLDER_ITEMS`] entries, without
+/// what its own listing would hide ([`Entry::concealed`]).
 pub(super) fn load_folder(
     fs: &dyn Fs,
     path: &Path,
@@ -176,7 +177,7 @@ pub(super) fn load_folder(
     };
     let mut entries: Vec<Entry> = iter
         .filter_map(Result::ok)
-        .filter(|e| show_hidden || !e.is_hidden())
+        .filter(|e| !e.concealed(show_hidden))
         .collect();
     sort.sort(&mut entries);
     let total = entries.len();

@@ -214,6 +214,60 @@ pub fn is_unc(path: &Path) -> bool {
     )
 }
 
+/// What the start of a path says about whether it is on the network ([`network_hint`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NetworkHint {
+    /// A UNC path: `\\server\share`, `//server/share` or `\\?\UNC\server\share`.
+    Network,
+    /// Not on a share whatever the drives are: relative, in the device namespace (`\\.\`) or on a
+    /// volume named by its GUID.
+    Not,
+    /// On this drive letter (uppercase), a mapped network drive when its type says so.
+    Drive(char),
+}
+
+/// What the text of `path` says about the network, for every way Windows spells a location (a
+/// drive, a share, with either slash, plain or `\\?\`). The one place that reads it, so that the
+/// places that ask which drive is a network one all agree. String work only.
+pub fn network_hint(path: &Path) -> NetworkHint {
+    let text = path.to_string_lossy().replace('/', r"\");
+    let drive = |s: &str| {
+        let mut chars = s.chars();
+        match (chars.next(), chars.next()) {
+            (Some(letter), Some(':')) if letter.is_ascii_alphabetic() => {
+                Some(letter.to_ascii_uppercase())
+            }
+            _ => None,
+        }
+    };
+    if let Some(rest) = text.strip_prefix(r"\\?\") {
+        if rest
+            .get(..4)
+            .is_some_and(|head| head.eq_ignore_ascii_case(r"UNC\"))
+        {
+            return NetworkHint::Network;
+        }
+        return drive(rest).map_or(NetworkHint::Not, NetworkHint::Drive);
+    }
+    if text.starts_with(r"\\.\") {
+        return NetworkHint::Not;
+    }
+    if text.starts_with(r"\\") {
+        return NetworkHint::Network;
+    }
+    drive(&text).map_or(NetworkHint::Not, NetworkHint::Drive)
+}
+
+/// Whether `path` is on the network: a share, or a drive letter that `remote_drive` (told the
+/// uppercase letter) says is a network drive.
+pub fn is_network_with(path: &Path, remote_drive: impl FnOnce(char) -> bool) -> bool {
+    match network_hint(path) {
+        NetworkHint::Network => true,
+        NetworkHint::Not => false,
+        NetworkHint::Drive(letter) => remote_drive(letter),
+    }
+}
+
 /// The `\\?\` form of an absolute path, which Windows' file functions take literally: no
 /// 260-character limit, and a trailing period or space, or a device name like `con`, stays part of
 /// the name instead of being stripped or turned into a device. `.` and `..` are resolved first,
@@ -721,6 +775,36 @@ mod tests {
         }
         for no in ["", "docs", "C:name", "/etc", "sftp://h/a", r"a\b", "1:\\a"] {
             assert!(!is_local_absolute(no), "{no}");
+        }
+    }
+
+    /// Every spelling of a share or a drive, with the drive `Z` mapped to a server.
+    #[test]
+    fn network_paths_by_every_spelling() {
+        let remote = |letter: char| letter == 'Z';
+        for (text, network) in [
+            (r"\\server\share\a.txt", true),
+            ("//server/share/a.txt", true),
+            (r"\\?\UNC\server\share\a.txt", true),
+            (r"\\?\unc\server\share\a.txt", true),
+            (r"Z:\a.txt", true),
+            (r"z:\a.txt", true),
+            ("Z:", true),
+            ("Z:a.txt", true),
+            (r"\\?\Z:\a.txt", true),
+            (r"C:\a.txt", false),
+            (r"\\?\C:\a.txt", false),
+            (r"\\.\PIPE\x", false),
+            (
+                r"\\?\Volume{0f1e2d3c-0000-0000-0000-000000000000}\a.txt",
+                false,
+            ),
+            (r"\\?\Z", false),
+            (r"1:\a.txt", false),
+            ("relative.txt", false),
+            ("", false),
+        ] {
+            assert_eq!(is_network_with(Path::new(text), remote), network, "{text}");
         }
     }
 

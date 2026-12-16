@@ -1,9 +1,15 @@
 //! The parts of a problem report that describe the PC, so a reporter isn't asked again: how Arke
-//! is installed and where (the path masked), its memory, the security software, and the drives.
+//! is installed and where (the path masked), its memory, the Windows version in full, the
+//! libraries in Arke's process that other companies made, the latest crash's module, the context
+//! menu extensions that held a menu up, how the monitors and the window are scaled, the security
+//! software, and the drives.
 //!
 //! - Read only while the report is prepared (the card opened, an option changed, Refresh), on the
 //!   report's background thread; never in the background or on a timer. The platform layer reads
-//!   (`platform::sys::report_security`, `report_drives`); this module only words it.
+//!   (`platform::sys::report_security`, `report_drives`, `report_edition`, `report_modules`,
+//!   `report_display`); this module only words it. What GPUI says of the window is read on the UI
+//!   thread first ([`ShownWindow`]). The crash and the menu trouble come from the log's lines, so
+//!   they are left out with the log.
 //! - Masking follows the report's: the exe's folder names are always `***` but for well-known
 //!   ones (`arke_core::scrub::mask_name`), with its root as a variable (`%ProgramFiles%`,
 //!   `%LOCALAPPDATA%`) or only its drive; volume labels are `***` while "Hide file and folder
@@ -16,7 +22,10 @@ use std::fmt::Write as _;
 use arke_core::format::format_size_base;
 use arke_core::scrub;
 
-use crate::platform::types::{DriveKind, DriveReport, ProductState, SecurityReport};
+use crate::platform::types::{
+    DisplayReport, DriveKind, DriveReport, LoadedModule, ProductState, SecurityReport,
+    WindowsEdition,
+};
 use crate::update::PackageManager;
 
 /// The kind of folder the running exe is in.
@@ -184,12 +193,232 @@ pub(super) fn memory_line(memory: Option<(u64, u64, u64, u64)>) -> String {
     )
 }
 
-/// Install and memory lines for the Environment section. Background thread.
-pub(super) fn environment_lines() -> String {
+/// A window as GPUI draws it, read on the UI thread when the report is prepared (the report's own
+/// thread can't ask GPUI).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct ShownWindow {
+    /// The size GPUI lays the window out in (logical pixels).
+    pub(super) viewport: (f32, f32),
+    /// The scale it multiplies that by to draw.
+    pub(super) scale: f32,
+}
+
+/// The Windows version line of the Environment section.
+pub(super) fn edition_line(edition: Option<&WindowsEdition>) -> String {
+    let Some(edition) = edition else {
+        return String::new();
+    };
+    let release = edition
+        .release
+        .as_deref()
+        .map_or_else(String::new, |release| format!(" {release}"));
+    let revision = edition
+        .revision
+        .map_or_else(String::new, |revision| format!(".{revision}"));
     format!(
-        "{}{}",
+        "- Windows version: {}{release}, build {}{revision}\n",
+        edition.product, edition.build
+    )
+}
+
+/// Libraries named in the report, at most; the rest are counted.
+const MODULES_SHOWN: usize = 40;
+
+/// The line about the libraries other companies made that Arke has loaded.
+pub(super) fn modules_line(modules: &[LoadedModule]) -> String {
+    const LABEL: &str = "- Libraries from other companies in Arke:";
+    if modules.is_empty() {
+        return format!("{LABEL} none\n");
+    }
+    let mut listed: Vec<String> = modules
+        .iter()
+        .take(MODULES_SHOWN)
+        .map(|module| {
+            let publisher = module.publisher.as_deref().unwrap_or("publisher unknown");
+            format!("{} ({publisher})", module.name)
+        })
+        .collect();
+    if modules.len() > MODULES_SHOWN {
+        listed.push(format!("+{} more", modules.len() - MODULES_SHOWN));
+    }
+    format!("{LABEL} {}\n", listed.join(", "))
+}
+
+/// The line about the latest crash in `log`: the module it was in, by file name alone (the crash
+/// record has its folder), and the exception code and thread.
+pub(super) fn crash_line(log: &str) -> String {
+    const HEAD: &str = "[crash] exception ";
+    let Some(line) = log.lines().rev().find(|line| line.starts_with(HEAD)) else {
+        return "- Last crash: none in the log\n".to_owned();
+    };
+    let code = line[HEAD.len()..].split(' ').next().unwrap_or("?");
+    let module = line.split_once(" in module ").map_or("?", |(_, rest)| {
+        rest.split_once(" (thread ").map_or(rest, |(m, _)| m)
+    });
+    let module = module.rsplit('\\').next().unwrap_or(module);
+    let thread = line
+        .split_once(" (thread ")
+        .and_then(|(_, rest)| rest.split_once(')'))
+        .map_or("?", |(thread, _)| thread);
+    format!("- Last crash: {module} (exception {code}, thread {thread})\n")
+}
+
+/// `n` of `what`: "1 host", "2 hosts".
+fn counted(n: usize, what: &str) -> String {
+    if n == 1 {
+        format!("1 {what}")
+    } else {
+        format!("{n} {what}s")
+    }
+}
+
+/// The line about the context menu extensions `log` says held a menu up or ended the host: how
+/// many reads were stuck (and the libraries on the stack of the host's thread then, most often
+/// first), hosts stopped for not answering, hosts that ended during a command. The lines are
+/// those `shell_host.rs` logs.
+pub(super) fn menu_trouble_line(log: &str) -> String {
+    const LABEL: &str = "- Context menu extensions:";
+    let (mut stuck, mut stopped, mut ended) = (0, 0, 0);
+    let mut on_stack: Vec<(&str, usize)> = Vec::new();
+    for line in log.lines() {
+        if let Some((_, rest)) = line.split_once("menu host: a menu still not read after ") {
+            stuck += 1;
+            let modules = rest.split_once("; on its stack: ").map_or("", |(_, m)| m);
+            for module in modules.split(", ").map(str::trim).filter(|m| !m.is_empty()) {
+                match on_stack.iter_mut().find(|(name, _)| *name == module) {
+                    Some((_, times)) => *times += 1,
+                    None => on_stack.push((module, 1)),
+                }
+            }
+        } else if line.contains("menu host: no menu ") && line.contains("; stopped") {
+            stopped += 1;
+        } else if line.contains("menu host: ended during a command") {
+            ended += 1;
+        }
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if stuck > 0 {
+        on_stack.sort_by_key(|(_, times)| std::cmp::Reverse(*times));
+        let mut part = counted(stuck, "stuck read");
+        if !on_stack.is_empty() {
+            let modules: Vec<String> = on_stack
+                .iter()
+                .map(|(name, times)| format!("{name} {times}x"))
+                .collect();
+            part = format!("{part} (on the stack: {})", modules.join(", "));
+        }
+        parts.push(part);
+    }
+    if stopped > 0 {
+        parts.push(format!(
+            "{} stopped after a timeout",
+            counted(stopped, "host")
+        ));
+    }
+    if ended > 0 {
+        parts.push(format!("{} ended during a command", counted(ended, "host")));
+    }
+    if parts.is_empty() {
+        return format!("{LABEL} no stuck or crashed reads in the log\n");
+    }
+    format!("{LABEL} {}\n", parts.join(", "))
+}
+
+/// The monitors, scaling and the window's sizes: the size Windows gives the window and the size
+/// GPUI draws it at, which differ when the picture is drawn small and stretched (#994).
+pub(super) fn display_lines(display: &DisplayReport, shown: Option<ShownWindow>) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    if !display.monitors.is_empty() {
+        let monitors: Vec<String> = display
+            .monitors
+            .iter()
+            .map(|m| {
+                let main = if m.primary { " (main)" } else { "" };
+                format!("{}x{} at {}%{main}", m.size.0, m.size.1, m.scale)
+            })
+            .collect();
+        let _ = writeln!(out, "- Monitors: {}", monitors.join(", "));
+    }
+    let process = display.awareness;
+    let window_awareness = display.window.as_ref().map(|w| w.awareness);
+    match (process, window_awareness) {
+        (Some(process), Some(window)) => {
+            let _ = writeln!(out, "- Scaling: process {process}, window {window}");
+        }
+        (Some(process), None) => {
+            let _ = writeln!(out, "- Scaling: process {process}");
+        }
+        _ => {}
+    }
+    let drawn = shown.map(|s| {
+        let size = (
+            (s.viewport.0 * s.scale).round() as u32,
+            (s.viewport.1 * s.scale).round() as u32,
+        );
+        let laid_out = format!(
+            "{:.0}x{:.0} at scale {}",
+            s.viewport.0, s.viewport.1, s.scale
+        );
+        (size, laid_out)
+    });
+    match (&display.window, drawn) {
+        (Some(window), Some((size, laid_out))) => {
+            let _ = write!(
+                out,
+                "- Window: {}x{} px at {}%, drawn at {}x{} px ({laid_out})",
+                window.size.0, window.size.1, window.scale, size.0, size.1
+            );
+            if window.size != size {
+                out.push_str("; the sizes differ, so Windows stretches the picture");
+            }
+            out.push('\n');
+        }
+        (Some(window), None) => {
+            let _ = writeln!(
+                out,
+                "- Window: {}x{} px at {}%",
+                window.size.0, window.size.1, window.scale
+            );
+        }
+        (None, Some((size, laid_out))) => {
+            let _ = writeln!(
+                out,
+                "- Window: drawn at {}x{} px ({laid_out})",
+                size.0, size.1
+            );
+        }
+        (None, None) => {}
+    }
+    out
+}
+
+/// The Environment section's lines about the PC and Arke's run: install, memory, the Windows
+/// version, libraries from other companies, the latest crash, context menu trouble, and the
+/// display. `shown` and `native` are the window as GPUI draws it and as the system knows it, read
+/// on the UI thread; `log` is the log (the previous file's lines, then the current file's), left
+/// out with the log itself, and so the lines taken from it. Background thread.
+pub(super) fn environment_lines(
+    shown: Option<ShownWindow>,
+    native: Option<crate::platform::types::WindowRef>,
+    log: Option<&str>,
+) -> String {
+    let edition = crate::platform::sys::report_edition();
+    // The libraries are told on Windows only: elsewhere the system doesn't say.
+    let modules = if cfg!(windows) {
+        modules_line(&crate::platform::sys::report_modules())
+    } else {
+        String::new()
+    };
+    format!(
+        "{}{}{}{}{}{}{}",
         install_line(),
-        memory_line(crate::platform::sys::memory_use())
+        memory_line(crate::platform::sys::memory_use()),
+        edition_line(edition.as_ref()),
+        modules,
+        log.map_or_else(String::new, crash_line),
+        log.map_or_else(String::new, menu_trouble_line),
+        display_lines(&crate::platform::sys::report_display(native), shown)
     )
 }
 
@@ -298,7 +527,7 @@ pub(super) fn disks_section(mask_names: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::platform::types::{FilterDriver, SecurityProduct};
+    use crate::platform::types::{FilterDriver, MonitorReport, SecurityProduct, WindowDisplay};
 
     fn roots() -> Vec<(ExePlace, &'static str, Option<String>)> {
         vec![
@@ -460,6 +689,147 @@ mod tests {
             filters: Vec::new(),
         };
         assert!(security_lines(&none).starts_with("- Antivirus: none\n"));
+    }
+
+    /// Windows is named in full: the product, the release, the build and its revision.
+    #[test]
+    fn the_windows_version_is_told_in_full() {
+        let edition = WindowsEdition {
+            product: "Windows 11 Pro".into(),
+            release: Some("26H2".into()),
+            build: 26300,
+            revision: Some(7019),
+        };
+        assert_eq!(
+            edition_line(Some(&edition)),
+            "- Windows version: Windows 11 Pro 26H2, build 26300.7019\n"
+        );
+        let older = WindowsEdition {
+            product: "Windows 10 Home".into(),
+            release: None,
+            build: 19045,
+            revision: None,
+        };
+        assert_eq!(
+            edition_line(Some(&older)),
+            "- Windows version: Windows 10 Home, build 19045\n"
+        );
+        assert_eq!(edition_line(None), "");
+    }
+
+    /// Libraries from other companies are listed by file name with who made them.
+    #[test]
+    fn other_companies_libraries_are_listed_with_their_publisher() {
+        let modules = [
+            LoadedModule {
+                name: "graphics.dll".into(),
+                publisher: Some("Example Graphics Ltd".into()),
+            },
+            LoadedModule {
+                name: "hook.dll".into(),
+                publisher: None,
+            },
+        ];
+        assert_eq!(
+            modules_line(&modules),
+            "- Libraries from other companies in Arke: graphics.dll (Example Graphics Ltd), \
+             hook.dll (publisher unknown)\n"
+        );
+        assert_eq!(
+            modules_line(&[]),
+            "- Libraries from other companies in Arke: none\n"
+        );
+    }
+
+    /// The latest crash's module, by file name alone: no folder of the user's is named.
+    #[test]
+    fn the_last_crash_names_its_module_without_folders() {
+        let log = "[t INFO  arke] a\n\
+            [crash] exception 0xC0000005 at 0x1 in module C:\\Users\\bob\\arke.exe+0x10 (thread main)\n\
+            [crash] called from arke.exe+0x2\n\
+            [t INFO  arke] b\n\
+            [crash] exception 0xC0000409 at 0x2 in module C:\\Program Files\\Foo\\hook.dll+0x1A2 \
+            (thread ui), read of 0x0\n";
+        assert_eq!(
+            crash_line(log),
+            "- Last crash: hook.dll+0x1A2 (exception 0xC0000409, thread ui)\n"
+        );
+        assert_eq!(
+            crash_line("[t INFO  arke] nothing\n"),
+            "- Last crash: none in the log\n"
+        );
+    }
+
+    /// Menu reads that were held up, hosts stopped for it and hosts that ended during a command.
+    #[test]
+    fn context_menu_trouble_is_counted_from_the_log() {
+        let log = "[t INFO  arke] menu host: a menu still not read after 5 s, at filling \"Open with\"; \
+            on its stack: a.dll, b.dll\n\
+            [t INFO  arke] menu host: a menu still not read after 6 s, at the extensions adding \
+            their items; on its stack: a.dll\n\
+            [t WARN  arke] menu host: no menu 5 s after it got to it; stopped\n\
+            [t WARN  arke] menu host: ended during a command, exit code: 0xc0000005\n\
+            [t INFO  arke] menu host: 120 ms for the menu\n";
+        assert_eq!(
+            menu_trouble_line(log),
+            "- Context menu extensions: 2 stuck reads (on the stack: a.dll 2x, b.dll 1x), \
+             1 host stopped after a timeout, 1 host ended during a command\n"
+        );
+        assert_eq!(
+            menu_trouble_line("[t INFO  arke] x\n"),
+            "- Context menu extensions: no stuck or crashed reads in the log\n"
+        );
+    }
+
+    /// #994: the size Windows gives the window and the size it is drawn at are both said, so a
+    /// picture drawn small and stretched shows.
+    #[test]
+    fn the_display_says_what_the_window_is_drawn_at() {
+        let display = DisplayReport {
+            monitors: vec![
+                MonitorReport {
+                    size: (3840, 2160),
+                    scale: 200,
+                    primary: true,
+                },
+                MonitorReport {
+                    size: (1920, 1080),
+                    scale: 100,
+                    primary: false,
+                },
+            ],
+            awareness: Some("per-monitor v2"),
+            window: Some(WindowDisplay {
+                size: (3200, 1800),
+                scale: 200,
+                awareness: "unaware",
+            }),
+        };
+        let drawn = ShownWindow {
+            viewport: (1600., 900.),
+            scale: 1.,
+        };
+        assert_eq!(
+            display_lines(&display, Some(drawn)),
+            "- Monitors: 3840x2160 at 200% (main), 1920x1080 at 100%\n\
+             - Scaling: process per-monitor v2, window unaware\n\
+             - Window: 3200x1800 px at 200%, drawn at 1600x900 px (1600x900 at scale 1); the \
+             sizes differ, so Windows stretches the picture\n"
+        );
+        let sharp = ShownWindow {
+            viewport: (1600., 900.),
+            scale: 2.,
+        };
+        assert!(
+            display_lines(&display, Some(sharp))
+                .ends_with("drawn at 3200x1800 px (1600x900 at scale 2)\n")
+        );
+        // Without what Windows says (Linux): the window alone.
+        assert_eq!(
+            display_lines(&DisplayReport::default(), Some(sharp)),
+            "- Window: drawn at 3200x1800 px (1600x900 at scale 2)\n"
+        );
+        assert_eq!(display_lines(&DisplayReport::default(), None), "");
     }
 
     fn disk(letter: char, kind: DriveKind) -> DriveReport {

@@ -1004,6 +1004,7 @@ fn a_hard_disk_is_walked_one_folder_at_a_time_depth_first() {
             &|| {},
             &BuildRules::default(),
             &|_, _| Err(io::ErrorKind::Unsupported.into()),
+            None,
         )
     };
     let on_drives = build(&drives);
