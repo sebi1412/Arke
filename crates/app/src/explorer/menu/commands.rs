@@ -161,6 +161,28 @@ impl Explorer {
             C::ExpandAllGroups => self.expand_all_groups(cx),
             C::CopyPath => self.copy_paths(&targets, cx),
             C::CopyRelativePath => self.copy_relative_paths(&targets),
+            C::OpenSharePointInBrowser => {
+                let target = targets
+                    .first()
+                    .map(|(p, _)| p.clone())
+                    .or_else(|| self.current_path().map(std::path::Path::to_path_buf));
+                if let Some(path) = target {
+                    let shell = Arc::clone(&self.services.shell);
+                    let tx = self.events_tx.clone();
+                    spawn_thread("sp-open-browser", move || {
+                        let result = shell.graph_web_url(&path).and_then(|url| match url {
+                            Some(u) => shell.open_url(&u),
+                            None => Err(crate::shell::ShellError::from(std::io::Error::new(
+                                std::io::ErrorKind::NotFound,
+                                "no SharePoint link",
+                            ))),
+                        });
+                        if let Err(e) = result {
+                            let _ = tx.send(AppEvent::Notice(Err(e.to_string())));
+                        }
+                    });
+                }
+            }
             C::CopyAddress => self.copy_address(&targets),
             C::EditAddress => self.start_edit_path(window, cx),
             C::ClearHistory => {

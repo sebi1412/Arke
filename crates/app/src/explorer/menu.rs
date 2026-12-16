@@ -165,6 +165,8 @@ pub(crate) enum MenuCommand {
     CopyPath,
     /// Details tree: the item's path below the folder shown (`src\ui\view.rs`).
     CopyRelativePath,
+    /// SharePoint/Graph: open the folder in the default browser via `webUrl`.
+    OpenSharePointInBrowser,
     NewFolder,
     NewTextFile,
     /// A folder's "New" › "Shortcut": an empty shortcut given to Windows' wizard (#735).
@@ -324,7 +326,9 @@ const fn glyph_for(command: MenuCommand) -> Option<Icon> {
         C::Open => Icon::Open,
         C::OpenInNewTab | C::OpenHitLocationInNewTab => Icon::TabOpen,
         C::OpenInSplit => Icon::Split,
-        C::OpenInNewWindow | C::DropShortcut | C::NewShortcut => Icon::External,
+        C::OpenInNewWindow | C::DropShortcut | C::NewShortcut | C::OpenSharePointInBrowser => {
+            Icon::External
+        }
         C::Cut | C::DropMove | C::MoveToPeer => Icon::Cut,
         C::Copy | C::CopyAddress | C::DropCopy | C::CopyToPeer | C::CopyText => Icon::Copy,
         C::Paste => Icon::Paste,

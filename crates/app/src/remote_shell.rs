@@ -1619,6 +1619,12 @@ impl Shell for RemoteShell {
                 .thumbnail_sized(&url, arke_remote::graph::ThumbnailSize::Large)?)
         })
     }
+    fn open_url(&self, url: &str) -> Result<(), ShellError> {
+        self.inner.open_url(url)
+    }
+    fn graph_web_url(&self, path: &Path) -> Result<Option<String>, ShellError> {
+        remote(path).map_or(Ok(None), |url| Ok(self.remotes.web_url(&url)?))
+    }
     fn media_details(
         &self,
         path: &Path,

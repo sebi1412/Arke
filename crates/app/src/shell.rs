@@ -1478,6 +1478,12 @@ pub(crate) trait Shell: Send + Sync + 'static {
         Ok(())
     }
 
+    /// Returns the `https://` `webUrl` for a SharePoint/Graph item, if available. Background thread.
+    fn graph_web_url(&self, path: &Path) -> Result<Option<String>, ShellError> {
+        let _ = path;
+        Ok(None)
+    }
+
     /// A video's or audio file's details (frame size, length, bitrate), from the system's
     /// property handlers in a separate process, like [`Shell::video_thumbnail`]. Background
     /// thread. `Ok(None)`: nothing known. `Err`: the process can't start.

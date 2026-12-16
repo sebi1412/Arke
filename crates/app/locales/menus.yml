@@ -609,6 +609,18 @@ menu.copy_path:
   fr: "Copier le chemin"
   ko: "경로 복사"
   th: "คัดลอกเป็นพาธ"
+menu.open_in_sharepoint:
+  en: Open in SharePoint
+  zh-TW: 在 SharePoint 中開啟
+  zh-CN: 在 SharePoint 中打开
+  de: In SharePoint öffnen
+  es: Abrir en SharePoint
+  pt-BR: Abrir no SharePoint
+  ja: SharePoint で開く
+  ru: "Открыть в SharePoint"
+  fr: "Ouvrir dans SharePoint"
+  ko: "SharePoint에서 열기"
+  th: "เปิดใน SharePoint"
 menu.open_in_explorer:
   en: Open in Windows File Explorer
   zh-TW: 在 Windows 檔案總管中開啟

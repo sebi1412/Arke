@@ -165,9 +165,6 @@ impl DriveItem {
     }
 
     fn https_web_url(&self) -> Option<String> {
-        if self.is_dir() {
-            return None;
-        }
         self.web_url
             .as_deref()
             .filter(|u| is_https_url(u))
@@ -630,9 +627,6 @@ impl GraphClient {
     ) -> RemoteResult<Option<String>> {
         if let Some(url) = cached.filter(|u| is_https_url(u)) {
             return Ok(Some(url.to_owned()));
-        }
-        if encode_subpath(subpath).is_empty() {
-            return Ok(None);
         }
         let item = self.fetch_item(subpath)?;
         Ok(item.https_web_url())
@@ -1514,15 +1508,16 @@ mod tests {
 
         let listing = client.list_with_metadata("Docs").unwrap();
         assert_eq!(listing.entries.len(), 3);
-        assert_eq!(listing.web_urls.len(), 1);
-        assert_eq!(listing.web_urls[0].0, "Docs/book.xlsx");
+        assert_eq!(listing.web_urls.len(), 2);
+        assert_eq!(listing.web_urls[0].0, "Docs/Folder");
+        assert_eq!(listing.web_urls[1].0, "Docs/book.xlsx");
         assert_eq!(
-            listing.web_urls[0].1,
+            listing.web_urls[1].1,
             "https://contoso.sharepoint.com/book.xlsx"
         );
 
         let cached = client
-            .fetch_web_url("Docs/book.xlsx", Some(&listing.web_urls[0].1))
+            .fetch_web_url("Docs/book.xlsx", Some(&listing.web_urls[1].1))
             .unwrap();
         assert_eq!(
             cached.as_deref(),
@@ -1798,58 +1793,6 @@ mod tests {
     #[test]
     fn supports_mkdir_rename_move_and_delete() {
         let transport = FakeTransport::new(vec![(201, "{}"), (200, "{}"), (200, "{}"), (204, "")]);
-        let client = GraphClient::new("b!1", "tok", Arc::<FakeTransport>::clone(&transport));
-
-        client.mkdir("Docs/New Folder").unwrap();
-        client
-            .rename_or_move("Docs/a.txt", "b!1", "Docs/b.txt")
-            .unwrap();
-        client
-            .rename_or_move("Docs/b.txt", "b!1", "Archive/b.txt")
-            .unwrap();
-        client.delete("Archive/b.txt").unwrap();
-
-        let seen = transport.seen.lock();
-        assert_eq!(seen[0].method, "POST");
-        assert_eq!(
-            seen[0].url,
-            "https://graph.microsoft.com/v1.0/drives/b%211/root:/Docs:/children"
-        );
-        assert_eq!(seen[1].method, "PATCH");
-        assert_eq!(
-            seen[1].url,
-            "https://graph.microsoft.com/v1.0/drives/b%211/root:/Docs/a.txt"
-        );
-        assert_eq!(seen[2].method, "PATCH");
-        assert_eq!(seen[3].method, "DELETE");
-        assert_eq!(
-            seen[3].url,
-            "https://graph.microsoft.com/v1.0/drives/b%211/root:/Archive/b.txt"
-        );
-        drop(seen);
-
-        assert!(matches!(
-            client.mkdir("recent/x"),
-            Err(RemoteError::ReadOnly)
-        ));
-        assert!(matches!(
-            client.delete("recent/x"),
-            Err(RemoteError::ReadOnly)
-        ));
-        assert!(matches!(
-            client.rename_or_move("recent/x", "b!1", "Docs/x"),
-            Err(RemoteError::ReadOnly)
-        ));
-    }
-
-    #[test]
-    fn supports_mkdir_rename_move_and_delete() {
-        let transport = FakeTransport::new(vec![
-            (201, "{}"),
-            (200, "{}"),
-            (200, "{}"),
-            (204, ""),
-        ]);
         let client = GraphClient::new("b!1", "tok", Arc::<FakeTransport>::clone(&transport));
 
         client.mkdir("Docs/New Folder").unwrap();

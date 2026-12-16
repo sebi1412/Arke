@@ -24,6 +24,16 @@ use crate::settings::SettingsStore;
 /// An early menu older than this isn't shown: the press was let go somewhere unheard of.
 const EARLY_MENU_FOR: Duration = Duration::from_secs(3);
 
+/// Whether `path` is a real (non-virtual) folder on a Microsoft Graph / SharePoint drive.
+fn is_browsable_graph_folder(path: &std::path::Path) -> bool {
+    arke_core::remote::RemoteUrl::from_path(path).is_some_and(|u| {
+        u.graph_drive_parts().is_some_and(|(_, sub)| {
+            let first = sub.trim_matches('/').split('/').next().unwrap_or_default();
+            !first.eq_ignore_ascii_case("recent")
+        })
+    })
+}
+
 impl Explorer {
     /// Right-click on an item: if it isn't selected, select only it (like Explorer), then open the
     /// menu.
@@ -705,6 +715,25 @@ impl Explorer {
                 // Windows background menu: New (file types), Open in Terminal, third-party items.
                 more_options(),
             ]);
+            if self
+                .current_path()
+                .is_some_and(is_browsable_graph_folder)
+            {
+                let at = entries
+                    .iter()
+                    .position(|e| {
+                        matches!(e, MenuEntry::Item(it) if it.command == C::RevealInExplorer)
+                    })
+                    .map_or(entries.len(), |i| i + 1);
+                entries.insert(
+                    at,
+                    item(
+                        t!("menu.open_in_sharepoint"),
+                        None,
+                        C::OpenSharePointInBrowser,
+                    ),
+                );
+            }
             // Redo, right under Undo, only when there is something to redo.
             if let Some(label) = redo {
                 let at = entries
@@ -921,6 +950,13 @@ impl Explorer {
             None,
             C::CopyPath,
         ));
+        if single && *is_dir && is_browsable_graph_folder(path) {
+            entries.push(item(
+                t!("menu.open_in_sharepoint"),
+                None,
+                C::OpenSharePointInBrowser,
+            ));
+        }
         // The tree names nested rows by their path below the folder shown.
         if self.tree_active() {
             entries.push(item(
@@ -1239,6 +1275,7 @@ fn pref_key(entry: &MenuEntry) -> Option<&'static str> {
             C::OpenWith(_) | C::OpenWithType(_) | C::ChooseApp => Some("open_with"),
             C::CopyPath => Some("copy_path"),
             C::CopyRelativePath => Some("relative_path"),
+            C::OpenSharePointInBrowser => Some("open_in_sharepoint"),
             C::SearchInFolder => Some("search_folder"),
             C::RevealInExplorer => Some("reveal"),
             C::Properties => Some("properties"),
