@@ -505,10 +505,20 @@ fn the_remote_shell_passes_everything_on() {
         ("app/src/shell.rs", "pub(crate) trait Shell:"),
         ("app/src/remote_shell.rs", "impl Shell for RemoteShell {"),
         "self.inner",
-        &[(
-            "device_thumbnail",
-            "only a phone or camera has one, and the default for any other item is none as well",
-        )],
+        &[
+            (
+                "device_thumbnail",
+                "only a phone or camera has one, and the default for any other item is none as well",
+            ),
+            (
+                "graph_web_url",
+                "only a Microsoft Graph / SharePoint drive has a browser webUrl",
+            ),
+            (
+                "preview_thumbnail",
+                "only a Microsoft Graph / SharePoint drive serves remote large preview thumbnails",
+            ),
+        ],
     );
 }
 
@@ -520,7 +530,10 @@ fn the_routing_fs_passes_everything_on() {
         ("core/src/fs.rs", "pub trait Fs:"),
         ("remote/src/routing.rs", "impl Fs for RoutingFs {"),
         "self.local",
-        &[],
+        &[(
+            "search_remote",
+            "only remote backends (Microsoft Graph) perform server-side search",
+        )],
     );
 }
 

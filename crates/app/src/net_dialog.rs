@@ -126,6 +126,35 @@ pub(crate) struct NetDialog {
 
 impl EventEmitter<NetDialogEvent> for NetDialog {}
 
+/// Session-only hint and Graph Explorer link shown below the Bearer token field.
+fn render_graph_token_hint() -> gpui::Div {
+    div()
+        .flex()
+        .flex_col()
+        .items_start()
+        .gap(theme::s_4())
+        .child(
+            div()
+                .text_size(theme::fs_12())
+                .text_color(theme::text_muted())
+                .child(t!("net.bearer_session_only").into_owned()),
+        )
+        .child(
+            crate::components::Link::new(
+                "net-open-graph-explorer",
+                t!("net.open_graph_explorer").into_owned(),
+            )
+            .key_stop()
+            .text_size(theme::fs_12())
+            .on_click(|_: &ClickEvent, _, cx| {
+                crate::workspace::update_page::open_url(
+                    "https://developer.microsoft.com/en-us/graph/graph-explorer",
+                    cx,
+                );
+            }),
+        )
+}
+
 impl NetDialog {
     pub(crate) fn new(
         kind: NetDialogKind,
@@ -1081,14 +1110,7 @@ impl NetDialog {
                 },
                 field(&self.password, window, cx),
             ))
-            .when(graph, |d| {
-                d.child(
-                    div()
-                        .text_size(theme::fs_12())
-                        .text_color(theme::text_muted())
-                        .child(t!("net.bearer_session_only").into_owned()),
-                )
-            })
+            .when(graph, |d| d.child(render_graph_token_hint()))
     }
 
     /// Plain http with a password: say what that means before the user allows it.

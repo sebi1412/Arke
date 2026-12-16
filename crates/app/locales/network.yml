@@ -544,6 +544,18 @@ net.bearer_session_only:
   fr: "Utilisé uniquement pour cette session ; jamais enregistré sur le disque."
   ko: "이 세션에서만 사용되며 디스크에 저장되지 않습니다."
   th: "ใช้เฉพาะในเซสชันนี้เท่านั้น และจะไม่บันทึกลงดิสก์"
+net.open_graph_explorer:
+  en: Open Graph Explorer
+  zh-TW: 開啟 Graph Explorer
+  zh-CN: 打开 Graph Explorer
+  de: Graph Explorer öffnen
+  es: Abrir Graph Explorer
+  pt-BR: Abrir Graph Explorer
+  ja: Graph Explorer を開く
+  ru: "Открыть Graph Explorer"
+  fr: "Ouvrir Graph Explorer"
+  ko: "Graph Explorer 열기"
+  th: "เปิด Graph Explorer"
 net.need_host:
   en: Enter a server name or address
   zh-TW: 請輸入伺服器名稱或位址
